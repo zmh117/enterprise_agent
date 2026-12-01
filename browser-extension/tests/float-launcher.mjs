@@ -36,6 +36,11 @@ export async function checkPageLauncher(context, control, first, second) {
     }
     throw new Error('持续采集未达到预期标签页数 ' + n);
   }
+  const panelOnSecond = () => control.evaluate(async url => {
+    const tab = (await chrome.tabs.query({active:true})).find(t => t.url === url);
+    const contexts = await chrome.runtime.getContexts({contextTypes:['SIDE_PANEL']});
+    return contexts.some(c => Number(new URL(c.documentUrl).searchParams.get('tab')) === tab?.id);
+  }, second.url());
   const a = await context.newCDPSession(first),
     b = await context.newCDPSession(second);
   const start = '开始本页采集',
@@ -65,7 +70,7 @@ export async function checkPageLauncher(context, control, first, second) {
     const moved = await orb(second).boundingBox();
     assert.ok(Math.abs(moved.x - box.x + 92) < 2);
     assert.deepEqual(await state(), both, '长按转拖动应保留两页');
-    assert.ok(!second.frames().some((f) => f.url().includes('/floating.html')));
+    assert.equal(await panelOnSecond(), false, '采集手势不应打开侧栏');
     assert.ok(
       !(await b.send('Accessibility.getFullAXTree')).nodes.some(
         (n) => n.role?.value === 'menuitem' && n.name?.value === stop,
@@ -117,7 +122,7 @@ export async function checkPageLauncher(context, control, first, second) {
     await delay(550);
     await touch('touchEnd');
     assert.deepEqual(await state(), [firstId], '触屏拖动不应改变其他页状态');
-    assert.ok(!second.frames().some((f) => f.url().includes('/floating.html')));
+    assert.equal(await panelOnSecond(), false, '采集手势不应打开侧栏');
     assert.ok(
       !(await b.send('Accessibility.getFullAXTree')).nodes.some(
         (n) => n.role?.value === 'menuitem' && n.name?.value === start,

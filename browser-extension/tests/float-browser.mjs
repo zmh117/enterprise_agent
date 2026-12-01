@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
 import {on} from 'node:events';
+import {setTimeout as delay} from 'node:timers/promises';
 import {createServer} from 'node:http';
 import {checkPageLauncher} from './float-launcher.mjs';
 import {checkStopReply} from './stop-reply.mjs';
@@ -219,7 +220,7 @@ export async function checkFloat({context, control, id, fixture, next, requests,
     await packing.close();
     const fake = await mes.evaluateHandle(id => {
       const iframe = document.createElement('iframe');
-      iframe.src = 'chrome-extension://' + id + '/floating.html#unregistered';
+      iframe.src = 'chrome-extension://' + id + '/side-panel.html#unregistered';
       document.body.append(iframe);
       return iframe;
     }, id);
@@ -238,29 +239,35 @@ export async function checkFloat({context, control, id, fixture, next, requests,
     const moved = await host.boundingBox();
     assert.ok(Math.abs(moved.x - button.x + 90) < 2 && Math.abs(moved.y - button.y + 42) < 2);
     assert.equal(moved.width, button.width, '拖动图标后仍然收起');
-    assert.ok(!mes.frames().some(f => f.url().startsWith('chrome-extension://' + id + '/floating.html')));
-    async function open() {
-      await Promise.all([
-        mes.waitForEvent('framenavigated', {predicate: f => f.url().startsWith('chrome-extension://' + id + '/floating.html')}),
-        host.click(),
-      ]);
-      const frame = mes.frames().find(f => f.url().startsWith('chrome-extension://' + id + '/floating.html'));
-      assert.ok(frame, '悬浮窗 iframe 应已加载');
-      await frame.locator('#floating-view').waitFor();
-      return frame;
+    assert.ok(!mes.frames().some(f => f.url().startsWith('chrome-extension://' + id + '/side-panel.html')));
+    async function open(source = mes) {
+      await source.bringToFront();
+      await source.locator('[data-mes-agent-host]').click();
+      const sourceId = await control.evaluate(async url =>
+        (await chrome.tabs.query({active:true})).find(t => t.url === url)?.id, source.url());
+      assert.ok(sourceId, '应能识别已激活的来源页');
+      let panel;
+      const prefix = 'chrome-extension://' + id + '/side-panel.html?';
+      for (let attempt = 0; attempt < 100 && !panel; attempt++) {
+        panel = context.pages().find(page => page.url().startsWith(prefix) &&
+          Number(new URL(page.url()).searchParams.get('tab')) === sourceId);
+        if (!panel) await delay(50);
+      }
+      assert.ok(panel, '应在 Chrome 原生侧栏中打开对话');
+      const url = panel.url();
+      assert.ok(await control.evaluate(async url =>
+        (await chrome.runtime.getContexts({contextTypes:['SIDE_PANEL']})).some(c => c.documentUrl === url), url));
+      await panel.locator('#floating-view').waitFor();
+      assert.ok(!source.frames().some(frame => frame.url() === url));
+      return panel;
     }
-    const frame = await open();
+    let frame = await open();
     await frame.locator('#agent-workshop').filter({hasText:'采集联调 › 一号基地 › 配液车间'}).waitFor();
-    const draft = frame.locator('#agent-question');
+    let draft = frame.locator('#agent-question');
     await frame.waitForFunction(() => !document.querySelector('#agent-send')?.disabled, null, {timeout:12000})
       .catch(async () => { throw new Error('助手登录状态 ' + await frame.locator('#agent-status').textContent()); });
-    const panel = await frame.frameElement();
-    const before = await panel.boundingBox();
-    assert.equal(Math.round(before.width),518,'阅读浮窗宽度');
-    await mes.mouse.move(before.x + 80, before.y - 22);
-    await mes.mouse.down(); await mes.mouse.move(before.x - 75, before.y + 8, {steps:8}); await mes.mouse.up();
-    const after = await panel.boundingBox();
-    assert.ok(Math.abs(after.x - before.x + 155) < 2 && Math.abs(after.y - before.y - 30) < 2, '窗口随拖动移动');
+    await mes.getByLabel('计划数量').fill('14');
+    assert.equal(await mes.getByLabel('计划数量').inputValue(), '14');
     const question = '检查合成保存操作';
     const rejected = '检查应用暂时不可用时能否重试';
     await draft.fill(rejected); await draft.press('Enter');
@@ -288,30 +295,29 @@ export async function checkFloat({context, control, id, fixture, next, requests,
     fixture.stdin.write('advance\n'); await next();
     await frame.locator('.answer').getByText(/我查一下/).first().waitFor();
     await draft.fill('未发送的追问');
-    await mes.mouse.click(after.x + after.width - 25, after.y - 22);
-    assert.equal(await panel.boundingBox(),null);
+    const tabId = Number(new URL(frame.url()).searchParams.get('tab'));
+    await control.evaluate(tabId => chrome.sidePanel.close({tabId}), tabId);
     for (let i = 0; i < 3; i++) {fixture.stdin.write('advance\n'); assert.equal((await next()).jobs, 1);}
+    frame = await open();
+    draft = frame.locator('#agent-question');
     await frame.waitForFunction(() => document.querySelector('.answer small')?.textContent === '已完成', null, {polling:100, timeout:12000});
-    await host.click();
     assert.equal(await draft.inputValue(), '未发送的追问');
     await frame.locator('.answer strong').filter({hasText:'缺少批号'}).waitFor();
     assert.equal(await frame.locator('.answer table tbody tr').count(), 1);
     await frame.locator('.answer pre code').waitFor();
-    await checkReply(frame, control);
+    await checkReply(frame, control, mes);
     await stopCollectorWorker(context, control, id);
-    // The test profile pre-grants host permissions. Exercise the API surface of the
-    // field installation, where the embedded extension page only has messaging.
-    await frame.evaluate(() => {
-      Object.defineProperty(chrome, 'tabs', {configurable:true, value:undefined});
-      Object.defineProperty(chrome.runtime, 'openOptionsPage', {configurable:true, value:undefined});
-      window.addEventListener('error', event => { window.__floatError = event.message; });
-    });
-    assert.equal(await frame.evaluate(() => typeof chrome.tabs), 'undefined');
+    const spoof = await context.newPage();
+    await spoof.goto(frame.url());
+    assert.equal(await spoof.evaluate(async () => (await chrome.runtime.sendMessage({
+      type:'float.verify', ticket:new URLSearchParams(location.search).get('ticket'),
+    })).ok), false, '普通扩展标签页不能冒充侧栏');
+    await spoof.close(); await mes.bringToFront();
     const historyUrl = 'chrome-extension://' + id + '/control.html#conversations';
     const [historyPage] = await Promise.all([
       context.waitForEvent('page', {timeout:5000}),
       frame.locator('#agent-open-history').click(),
-    ]).catch(async error => { throw new Error(await frame.evaluate(() => window.__floatError) || error.message); });
+    ]);
     await historyPage.waitForURL(historyUrl);
     await historyPage.close();
     await mes.bringToFront();
@@ -328,39 +334,49 @@ export async function checkFloat({context, control, id, fixture, next, requests,
     });
     assert.ok(consoleFocused, '控制台应在当前窗口获得焦点');
     await mes.bringToFront();
-    assert.equal(await frame.evaluate(() => window.__floatError), undefined);
     assert.equal(await draft.inputValue(), '未发送的追问');
     for (const type of ['float.captureStart','float.captureStop']) {
-      const reply=await frame.evaluate(type=>chrome.runtime.sendMessage({type,ticket:location.hash.slice(1)}),type);
-      assert.equal(reply?.ok,false,'嵌入的对话页不能发起采集命令');
+      const reply=await frame.evaluate(type=>chrome.runtime.sendMessage({type,ticket:new URLSearchParams(location.search).get('ticket')}),type);
+      assert.equal(reply?.ok,false,'侧栏不能冒充来源页发起采集命令');
     }
     for (const fields of [{ticket:'unregistered',view:'history'}, {ticket:undefined,view:'https://example.test'}]) {
       const result = await frame.evaluate(fields => chrome.runtime.sendMessage({
-        type:'float.openControl', ...fields, ticket:fields.ticket ?? location.hash.slice(1),
+        type:'float.openControl', ...fields, ticket:fields.ticket ?? new URLSearchParams(location.search).get('ticket'),
       }), fields);
       assert.equal(result?.ok, false);
     }
     await control.locator('nav a[href="#sites"]').click();
     assert.equal(await mes.locator('body').getByText(question).count(), 0);
     await mes.reload(); await host.waitFor();
-    const recovered = await open();
+    let recovered = await open();
     await recovered.locator('.answer strong').filter({hasText:'缺少批号'}).waitFor();
     assert.equal(await recovered.locator('.question').count(), 1);
+    await recovered.locator('#agent-question').fill('原标签页的草稿');
     const sibling=await context.newPage();
     try {
       await sibling.goto(mes.url());
       await sibling.locator('[data-mes-agent-host]').waitFor();
       await checkPageLauncher(context,control,mes,sibling);
+      const otherPanel = await open(sibling);
+      await otherPanel.waitForFunction(() => !document.querySelector('#agent-send').disabled);
+      assert.equal(await otherPanel.locator('#agent-question').inputValue(), '');
+      await otherPanel.locator('#agent-question').fill('仅在另一个标签页输入');
+      const otherTab = Number(new URL(otherPanel.url()).searchParams.get('tab'));
+      await control.evaluate(tabId => chrome.sidePanel.close({tabId}), otherTab);
     } finally {await sibling.close();}
+    recovered = await open();
+    await recovered.waitForFunction(() => !document.querySelector('#agent-send').disabled);
+    assert.equal(await recovered.locator('#agent-question').inputValue(), '原标签页的草稿');
     if (process.env.EA_CHAT_PREVIEW_DIR) {
       await recovered.locator('#agent-answers').evaluate(el => { el.scrollTop = 0; });
-      await (await recovered.frameElement()).screenshot({path:join(process.env.EA_CHAT_PREVIEW_DIR, 'agent-chatgpt-floating.png')});
+      await recovered.screenshot({path:join(process.env.EA_CHAT_PREVIEW_DIR, 'agent-chatgpt-floating.png')});
     }
     const posts = requests.filter(([method,path]) => method === 'POST' && path.endsWith('/messages'));
     assert.equal(posts.length, 1);
     assert.ok(!requests.some(([method,path]) => method === 'GET' && path.includes('/messages/')),
       '平台明确拒绝的问题不应进入丢失回执恢复');
-    await checkStopReply(recovered, mes, requests);
+    await mes.bringToFront();
+    await checkStopReply(recovered, recovered, requests);
     await rules.locator('[data-binding-id="' + mesRuleId + '"]').click();
     await control.locator('#site-floating').uncheck(); await persist();
     await host.waitFor({state:'detached'});
@@ -384,9 +400,6 @@ export async function checkFloat({context, control, id, fixture, next, requests,
     await control.waitForFunction(() => document.querySelector('#live-tabs').textContent.includes('正在采集'));
     const switchingFrame = await open();
     await switchingFrame.waitForFunction(() => !document.querySelector('#agent-send').disabled);
-    await switchingFrame.evaluate(() => {
-      Object.defineProperty(chrome, 'tabs', {configurable:true, value:undefined});
-    });
     await switchingFrame.locator('#agent-connection summary').click();
     await switchingFrame.locator('#agent-switch').click();
     await signIn('demo-second', true);
@@ -398,6 +411,6 @@ export async function checkFloat({context, control, id, fixture, next, requests,
     await rules.getByText('暂无地址规则').waitFor();
     assert.equal(await control.locator('#workshop-environment option').count(), 1, '换账号后不得继承其他用户的环境车间');
     assert.ok(await control.locator('#workshop-revoke').isHidden());
-    console.log(JSON.stringify({workerRestart:true, floatingNavigation:true, workshopScope:true, accountSwitch:true, floatingHost:mesHost, launcherDrag:true, windowDrag:true, multiSite:true, collapsedStream:true, draftRetained:true, reloaded:true, disabled:true, submittedJobs:posts.length}));
+    console.log(JSON.stringify({workerRestart:true, sidePanelNavigation:true, workshopScope:true, accountSwitch:true, floatingHost:mesHost, launcherDrag:true, mesFormEditable:true, multiSite:true, collapsedStream:true, draftRetained:true, reloaded:true, disabled:true, submittedJobs:posts.length}));
   } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 }

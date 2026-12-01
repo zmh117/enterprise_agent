@@ -61,7 +61,9 @@ export interface AgentTimeline {
   questions(rows: {job_id: string; question: string; asked_at?: string}[], prepend: boolean): void;
 }
 
-export function setupAgentPanel(timeline?: AgentTimeline, frameTicket?: string, onSites?: (clients: WorkshopClient[], catalog?: SiteCatalog) => void) {
+export function setupAgentPanel(timeline?: AgentTimeline, panel?: {ticket: string; tabId: number}, onSites?: (clients: WorkshopClient[], catalog?: SiteCatalog) => void) {
+  const frameTicket = panel?.ticket;
+  const draftSlot = panel && 'panel-draft:' + panel.tabId;
   const input = el<HTMLInputElement>('agent-origin'),
     applications = el<HTMLSelectElement>('agent-app');
   const question = el<HTMLTextAreaElement>('agent-question'),
@@ -83,6 +85,18 @@ export function setupAgentPanel(timeline?: AgentTimeline, frameTicket?: string, 
   type Turn = { job?: string; stopping: boolean };
   let turn: Turn | undefined, latestJob: string | undefined;
   let composerReady = false, posting = false;
+  let draftScope = '';
+  function saveDraft() {
+    if (!draftSlot || !storageKey || selection?.signal.aborted) return;
+    void chrome.storage.session.set({[draftSlot]: {
+      ticket:frameTicket, scope:draftScope, recording:binding ?? null, text:question.value,
+    }}).catch(() => { status.textContent = '草稿暂时无法保存，请保持侧栏打开。'; });
+  }
+  question.addEventListener('input', saveDraft);
+  function clearSentDraft() {
+    question.value = '';
+    saveDraft();
+  }
   function renderComposer() {
     const label = turn ? (turn.stopping ? '正在停止' : '停止回答') : '发送';
     send.dataset.action = turn ? 'stop' : 'send';
@@ -281,7 +295,7 @@ export function setupAgentPanel(timeline?: AgentTimeline, frameTicket?: string, 
   };
   clear.onclick = () => {
     if (frameTicket && binding) {
-      void selectApp().catch(e => { status.textContent = explain(e); });
+      void selectApp(undefined, null).catch(e => { status.textContent = explain(e); });
       return;
     }
     binding = null;
@@ -392,7 +406,7 @@ export function setupAgentPanel(timeline?: AgentTimeline, frameTicket?: string, 
         if (frameTicket) {
           const draft = question.value;
           await selectApp(undefined, rid);
-          if (!question.value) question.value = draft;
+          if (!question.value) { question.value = draft; saveDraft(); }
           return;
         }
         binding = rid;
@@ -411,6 +425,7 @@ export function setupAgentPanel(timeline?: AgentTimeline, frameTicket?: string, 
   };
   let generation = 0;
   function reset() {
+    storageKey = '';
     el('agent-http-note').hidden = !/^http:\/\//i.test(input.value.trim());
     login.disabled = false;
     login.textContent = '用系统账号登录';
@@ -623,7 +638,8 @@ export function setupAgentPanel(timeline?: AgentTimeline, frameTicket?: string, 
     }
   }
 
-  async function selectApp(chosen?: Chat, explicitRecording?: string) {
+  async function selectApp(chosen?: Chat, explicitRecording?: string | null) {
+    storageKey = '';
     resetRecording();
     binding = explicitRecording;
     selection?.abort();
@@ -646,8 +662,19 @@ export function setupAgentPanel(timeline?: AgentTimeline, frameTicket?: string, 
     const current = app;
     const currentWorkshop=await showWorkshop(p,current,signal);
     signal.throwIfAborted();
-    const key=chatKey(p,current,currentWorkshop,explicitRecording);
+    draftScope = JSON.stringify([chatKey(p,current,currentWorkshop),current.scope_ref]);
+    if (draftSlot) {
+      const draft = (await chrome.storage.session.get(draftSlot))[draftSlot] as
+        {ticket:string; scope:string; recording:string | null; text:string} | undefined;
+      signal.throwIfAborted();
+      if (draft && draft.ticket === frameTicket && draft.scope === draftScope) {
+        if (explicitRecording === undefined) binding = draft.recording ?? undefined;
+        if ((binding ?? null) === draft.recording && !question.value) question.value = draft.text;
+      }
+    }
+    const key = chatKey(p,current,currentWorkshop,binding || undefined);
     storageKey = key;
+    if (explicitRecording !== undefined) saveDraft();
     await chrome.storage.local.set({
       [JSON.stringify(['agent-app', p.origin, account])]: current.id,
     });
@@ -749,7 +776,7 @@ export function setupAgentPanel(timeline?: AgentTimeline, frameTicket?: string, 
         if (!signal.aborted && storageKey !== chatKey(p,current,bound,binding || undefined)) await selectApp();
       } catch { /* The sending path rechecks the document, binding and revision. */ }
     };
-    chrome.runtime.onMessage.addListener(message => { if (message.type === 'float.pageChanged') update(); });
+    chrome.runtime.onMessage.addListener(message => { if (message.type === 'float.pageChanged' && message.tabId === panel?.tabId) void update(); });
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area === 'local' && Object.keys(changes).some(key => key.startsWith('["site-rules",'))) update();
     });
@@ -928,22 +955,24 @@ export function setupAgentPanel(timeline?: AgentTimeline, frameTicket?: string, 
       show(await finishMessage(key, ref, receipt), p, signal);
     };
     try {
-      if (frameTicket && !pending && binding==null) {
+      if (frameTicket) {
         if (!availableBindings) throw new Error('请等待当前页面的绑定范围核对完成');
         const resolved=await chrome.runtime.sendMessage({type:'float.workshop',ticket:frameTicket,
           destination:workshopClient(p,current,signal).destination,bindings:availableBindings});
         if (!resolved?.ok || resolved.binding?.id !== displayedBinding?.id ||
-            resolved.binding?.revision !== displayedBinding?.revision || chatKey(p,current,resolved.binding)!==key)
+            resolved.binding?.revision !== displayedBinding?.revision || chatKey(p,current,resolved.binding,binding || undefined)!==key)
           throw new Error('发送页已变化，请核对当前绑定范围后再发送');
-        if (resolved.page) ref.page=resolved.page;
-        ref.recording=null;
+        if (!pending && binding == null) {
+          if (resolved.page) ref.page = resolved.page;
+          ref.recording = null;
+        }
       }
       if (pending) {
         const receipt = await lookup(p, path, ref, signal);
         if (receipt) {
           if (!frameTicket && binding === ref.recording) binding = undefined;
           await accepted(receipt);
-          if (question.value === value && value === originalQuestion) question.value = '';
+          if (question.value === value && value === originalQuestion) clearSentDraft();
           originalQuestion = undefined;
           pending = history.awaiting[0];
           status.textContent = '已恢复上一条问题的回答。';
@@ -993,7 +1022,7 @@ export function setupAgentPanel(timeline?: AgentTimeline, frameTicket?: string, 
       await accepted(receipt);
       pending = history.awaiting[0];
       originalQuestion = undefined;
-      if (question.value === value) question.value = '';
+      if (question.value === value) clearSentDraft();
       if (!submitted.stopping) status.textContent = '已连接';
       void historyPage?.refresh();
       await loadPage(p, signal);
@@ -1021,7 +1050,7 @@ export function setupAgentPanel(timeline?: AgentTimeline, frameTicket?: string, 
             await accepted(receipt);
             originalQuestion = undefined;
             pending = history.awaiting[0];
-            if (question.value === value) question.value = '';
+            if (question.value === value) clearSentDraft();
             await loadPage(p, signal);
             return;
           }

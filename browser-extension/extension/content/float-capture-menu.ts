@@ -11,7 +11,6 @@ const labels = {
 export function captureMenu(
   root: ShadowRoot,
   launcher: HTMLButtonElement,
-  more: HTMLButtonElement,
   ticket: string,
 ) {
   const menu = document.createElement('section');
@@ -28,6 +27,8 @@ export function captureMenu(
   const liveNotice = document.createElement('span');
   liveNotice.className = 'visually-hidden';
   liveNotice.setAttribute('role', 'status');
+  launcher.setAttribute('aria-haspopup', 'menu');
+  launcher.setAttribute('aria-expanded', 'false');
   launcher.append(badge);
   root.append(menu, liveNotice);
   const events = new AbortController();
@@ -49,7 +50,7 @@ export function captureMenu(
   }
   function render() {
     const label = current ? labels[current.state] : '未采集';
-    launcher.title = '单击对话，右键或长按打开本页采集菜单，拖动移位 · ' + label;
+    launcher.title = '单击打开侧边栏，右键或长按打开本页采集菜单，拖动移位 · ' + label;
     launcher.setAttribute('aria-label', '询问 采集助手 · ' + label);
     badge.hidden = !current;
     badge.textContent =
@@ -83,7 +84,7 @@ export function captureMenu(
     const trigger = anchor;
     anchor = undefined;
     menu.hidePopover();
-    more.setAttribute('aria-expanded', 'false');
+    launcher.setAttribute('aria-expanded', 'false');
     if (focus) trigger.focus({ preventScroll: true });
   }
   async function read() {
@@ -108,7 +109,7 @@ export function captureMenu(
   function open(source: HTMLElement) {
     anchor = source;
     if (!menu.matches(':popover-open')) menu.showPopover();
-    more.setAttribute('aria-expanded', 'true');
+    launcher.setAttribute('aria-expanded', 'true');
     if (!busy) {
       known = false;
       action.disabled = true;
@@ -147,12 +148,6 @@ export function captureMenu(
       action.disabled = !known;
     }
   };
-  more.onclick = (e) => {
-    if (e.isTrusted) {
-      if (anchor) close(true);
-      else open(more);
-    }
-  };
   document.addEventListener(
     'pointerdown',
     (e) => {
@@ -161,7 +156,7 @@ export function captureMenu(
     { capture: true, signal: events.signal },
   );
   root.addEventListener('pointerdown', (e) => {
-    if (anchor && !e.composedPath().some((n) => n === menu || n === launcher || n === more)) close();
+    if (anchor && !e.composedPath().some((n) => n === menu || n === launcher)) close();
   });
   root.addEventListener('keydown', (e) => {
     if (e instanceof KeyboardEvent && anchor && (e.key === 'Escape' || e.key === 'Tab')) {
@@ -177,6 +172,10 @@ export function captureMenu(
     close,
     place,
     read,
+    notice(text: string) {
+      liveNotice.textContent = text;
+      launcher.title = text;
+    },
     dispose() {
       ++generation;
       close();

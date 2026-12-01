@@ -2,8 +2,9 @@ import { setupAgentPanel } from './agent-panel';
 import { createTimeline } from './floating-timeline';
 
 async function start() {
-  const ticket = location.hash.slice(1);
-  if (!ticket || window === top) return;
+  const params = new URLSearchParams(location.search);
+  const ticket = params.get('ticket'), tabId = Number(params.get('tab'));
+  if (!ticket || !Number.isSafeInteger(tabId) || tabId <= 0 || window !== top) return;
   const result = await chrome.runtime.sendMessage({type:'float.verify', ticket});
   if (!result?.ok) return;
 
@@ -36,6 +37,6 @@ async function start() {
   const saved = await chrome.storage.local.get('agentOrigin');
   if (!saved.agentOrigin) byId('agent-status').textContent = '请先在插件控制台连接 Enterprise Agent。';
   byId('floating-view').hidden = false;
-  setupAgentPanel(createTimeline(byId('agent-answers')), ticket);
+  setupAgentPanel(createTimeline(byId('agent-answers')), {ticket,tabId});
 }
 void start().catch(() => { document.body.textContent = '助手连接失败，请刷新当前页面后重试。'; });

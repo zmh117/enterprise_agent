@@ -15,10 +15,10 @@ const bundle = await build({
   define: { 'process.env.NODE_ENV': '"production"' },
 });
 const resources = new Map([
-  ['/floating.html', ['text/html', (await source('floating.html')).replace('<!-- agent-panel -->', await source('agent-panel.html'))]],
-  ['/floating-page.css', ['text/css', await source('floating.css')]],
+  ['/side-panel.html', ['text/html', (await source('side-panel.html')).replace('<!-- agent-panel -->', await source('agent-panel.html'))]],
+  ['/side-panel.css', ['text/css', await source('floating.css')]],
   ['/chat.css', ['text/css', await source('chat.css')]],
-  ['/floating.js', ['text/javascript', bundle.outputFiles[0].text]],
+  ['/side-panel.js', ['text/javascript', bundle.outputFiles[0].text]],
 ]);
 const rows = Array.from({length: 18}, (_, i) => `| ${i + 1} | 检查 | 这是一行用于验证自动换行的合成记录。 |`);
 const fields = Array.from({length: 20}, (_, i) => '字段' + (i + 1));
@@ -37,9 +37,9 @@ try {
     const file = resources.get(new URL(route.request().url()).pathname);
     return file ? route.fulfill({contentType: file[0], body: file[1]}) : route.abort();
   });
-  await page.goto('https://layout.test/floating.html');
+  await page.goto('https://layout.test/side-panel.html');
   await page.evaluate(async () => {
-    const {createTimeline} = await import('/floating.js');
+    const {createTimeline} = await import('/side-panel.js');
     document.querySelector('#floating-view').hidden = false;
     document.querySelector('#agent-connection').open = false;
     const timeline = createTimeline(document.querySelector('#agent-answers'));
@@ -86,7 +86,7 @@ try {
       }
     }
   }
-  console.log('浮窗长表格、代码块与后文在流式及完成状态下均无重叠（320 / 420 / 720px）');
+  console.log('侧栏长表格、代码块与后文在流式及完成状态下均无重叠（320 / 420 / 720px）');
 } finally {
   await browser.close();
 }

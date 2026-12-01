@@ -2,7 +2,7 @@ import {localPageContext,localPageRule} from '../site-rules';
 import {LiveCapture} from './live-capture';
 import {parsePolicy, policyForOrigins, revokedHostMatches} from '../../shared/policy';
 import { bindingForPage } from '../../shared/workshop';
-import { floatAccess, floatHostPage, listenForFloatSites } from './float-sites';
+import { preparePanel, panelPage, floatHostPage, listenForFloatSites } from './float-sites';
 import { rememberPlatform } from '../../shared/platform-traffic';
 import { SessionManager } from './session/manager';
 import { observeWorkerTask } from './worker-task';
@@ -30,7 +30,7 @@ chrome.webNavigation.onReferenceFragmentUpdated.addListener(d=>liveNavigation(d,
 chrome.storage.onChanged.addListener((changes,area)=>{if (area==='local' && (changes.agentOrigin || changes.agentActiveAccount ||
   Object.keys(changes).some(key=>key.startsWith('["workshop-bindings",')))) liveGuard(()=>captureLock(()=>live.settingsChanged(changes)));});
 chrome.permissions.onRemoved.addListener(p=>liveGuard(()=>captureLock(()=>live.revoked(url=>(p.origins ?? []).some(pattern=>revokedHostMatches(pattern,url))))));
-chrome.tabs.onRemoved.addListener(id => void observeWorkerTask('清理浮窗授权', chrome.storage.session.remove('float-ticket:' + id)));
+chrome.tabs.onRemoved.addListener(id => void observeWorkerTask('清理浮窗授权', chrome.storage.session.remove(['float-ticket:' + id, 'panel-draft:' + id])));
 const guard = (fn: () => void | Promise<unknown>) => { void observeWorkerTask('处理录制事件', manager.ready.then(fn)); };
 
 // Synchronous top-level registration: no attach is possible before these listeners exist.
@@ -72,6 +72,14 @@ function validateCommand(m: any) {
 }
 chrome.runtime.onMessage.addListener((m, sender, respond) => {
   if (!m || typeof m !== 'object' || typeof m.type !== 'string' || sender.id !== chrome.runtime.id) return;
+  // Chrome requires a user gesture at open(). The authorized top document already
+  // configured its tab-specific panel before rendering the launcher.
+  if (m.type === 'sidePanel.open') {
+    if (sender.tab?.id === undefined || sender.frameId !== 0 || sender.tab.incognito ||
+        !/^https?:\/\//.test(sender.url ?? '')) { respond({ok:false}); return; }
+    void chrome.sidePanel.open({tabId:sender.tab.id}).then(() => respond({ok:true}), () => respond({ok:false}));
+    return true;
+  }
   const run = async () => {
     await manager.ready;
     await live.ready;
@@ -81,7 +89,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
     if (m.type === 'page.ended') { manager.ended(m.ticketId, sender); return { ok: true }; }
     if (m.type === 'capture.batch') return manager.capture(m, sender);
     if (m.type === 'page.transport_error') { manager.transportError(m.ticketId, sender, String(m.code).slice(0, 100)); return { ok: true }; }
-    if (m.type === 'float.prepare') return {ticket: await floatAccess(sender)};
+    if (m.type === 'float.prepare') return {ticket: await preparePanel(sender)};
     if (['float.captureStatus','float.captureStart','float.captureStop'].includes(m.type)) {
       const command = async () => {
         const top = await floatHostPage(sender,m.ticket);
@@ -102,26 +110,25 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
       return m.type === 'float.captureStatus' ? command() : captureLock(command);
     }
     if (m.type === 'float.openControl') {
-      if ((m.view !== 'history' && m.view !== 'console') ||
-          typeof m.ticket !== 'string' || !await floatAccess(sender, m.ticket)) return {ok:false};
+      const page = await panelPage(sender, m.ticket);
+      if (!page || (m.view !== 'history' && m.view !== 'console')) return {ok:false};
       if (m.view === 'history') {
-        await chrome.tabs.create({url: chrome.runtime.getURL('control.html#conversations'), windowId: sender.tab?.windowId});
+        await chrome.tabs.create({url: chrome.runtime.getURL('control.html#conversations'), windowId: (await chrome.tabs.get(page.tabId)).windowId});
       } else {
         await chrome.runtime.openOptionsPage();
       }
       return {ok:true};
     }
-    if (m.type === 'float.destination' && typeof m.ticket === 'string' && sender.tab?.id && await floatAccess(sender,m.ticket)) {
-      const top = await chrome.webNavigation.getFrame({tabId:sender.tab.id,frameId:0});
-      return {app:top && (await localPageRule(top.url))?.app};
+    if (m.type === 'float.destination') {
+      const page = await panelPage(sender, m.ticket);
+      return {app:page && (await localPageRule(page.top.url))?.app};
     }
     if (m.type === 'float.workshop') {
-      const asked=Date.now(), tabId=sender.tab?.id;
-      if (typeof m.ticket !== 'string' || !tabId || !Array.isArray(m.bindings) || !m.destination) return {ok:false};
-      const top=await chrome.webNavigation.getFrame({tabId, frameId:0});
-      if (!top || !await floatAccess(sender,m.ticket)) return {ok:false};
-      const grant=(await chrome.storage.session.get('float-ticket:'+tabId))['float-ticket:'+tabId] as {top?:string}|undefined;
-      if (grant?.top!==top.documentId) return {ok:false};
+      const asked = Date.now();
+      if (!Array.isArray(m.bindings) || !m.destination) return {ok:false};
+      const page = await panelPage(sender, m.ticket);
+      if (!page) return {ok:false};
+      const {tabId, top} = page;
       const latest = await chrome.webNavigation.getFrame({tabId, frameId:0});
       if (latest?.documentId !== top.documentId || latest.url !== top.url) return {ok:false};
       const binding=bindingForPage(top.url,m.bindings,m.destination.origin);
@@ -131,10 +138,10 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
       return {ok:true,captureState:live.tabState(tabId),binding,
         page:binding?live.questionPage(tabId,top.documentId,binding,m.destination,asked):null};
     }
-    if (m.type === 'float.verify') return {ok: typeof m.ticket === 'string' && await floatAccess(sender, m.ticket)};
+    if (m.type === 'float.verify') return {ok: !!await panelPage(sender, m.ticket)};
     if (m.type === 'agent.exclude_origin' && typeof m.ticket === 'string') {
       const saved = await chrome.storage.local.get('agentOrigin');
-      return {ok: saved.agentOrigin === m.origin && await floatAccess(sender, m.ticket)};
+      return {ok: saved.agentOrigin === m.origin && !!await panelPage(sender, m.ticket)};
     }
     if (!controlSender(sender)) throw new Error('只有扩展控制页可以发送控制命令');
     if (m.type === 'agent.exclude_origin') {

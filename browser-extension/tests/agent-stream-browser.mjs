@@ -36,6 +36,8 @@ const root = await mkdtemp(join(tmpdir(), 'mes-agent-stream-'));
 let context, fixture, upstream, streamSocket;
 let unavailable = false;
 const floating = process.env.EA_TEST_FLOAT === '1';
+// Some Chrome builds report native side panels as CDP targets of type other.
+if (floating) process.env.PW_CHROMIUM_ATTACH_TO_OTHER = '1';
 const mesHost = process.env.EA_FLOAT_HOST ?? 'mes-qa.test';
 let lostMessageReceipt = floating;
 let rejectFirstFloatingMessage = floating;
@@ -221,7 +223,7 @@ try {
   await rm(root, { recursive: true, force: true });
 }
 
-async function checkReply(surface, control) {
+async function checkReply(surface, control, ownerPage) {
   const thread = surface.locator('#agent-answers');
   const question = thread.locator('.chat-question').first();
   const answer = thread.locator('.chat-reply').first();
@@ -237,7 +239,7 @@ async function checkReply(surface, control) {
   assert.ok(buttonBox.x < answerBox.x + 10 && buttonBox.y > answerBox.y);
   assert.equal(await question.getByRole('button').count(), 0);
 
-  const activePage = surface.page?.() ?? surface;
+  const activePage = ownerPage ?? surface.page?.() ?? surface;
   await activePage.bringToFront();
   assert.match(await answer.locator('.reply-duration').innerText(), /用时 .*(秒|分|小时)/);
   assert.match(await question.getAttribute('title'), /^提问时间 .+\d{2}:\d{2}:\d{2}$/);
@@ -281,7 +283,7 @@ async function runBrowserTest() {
   const launch = () => chromium.launchPersistentContext(join(root, 'profile'), {
     channel: 'chromium',
     viewport: null,
-    headless: true,
+    headless: !floating,
     ...(process.env.MES_TEST_CHROME
       ? { executablePath: process.env.MES_TEST_CHROME }
       : {}),
@@ -289,10 +291,11 @@ async function runBrowserTest() {
     args: [
       ...flags,
       ...(floating ? ['--host-resolver-rules=MAP ' + mesHost + ' 127.0.0.1', '--no-proxy-server'] : []),
-      '--headless=new',
+      ...(!floating ? ['--headless=new'] : []),
       '--window-size=1280,820',
-      '--disable-extensions-except=' + unpacked,
-      '--load-extension=' + unpacked,
+      ...(!process.env.MES_TEST_CHROME ? [
+        '--disable-extensions-except=' + unpacked, '--load-extension=' + unpacked,
+      ] : []),
       '--enable-unsafe-extension-debugging',
     ],
   });
