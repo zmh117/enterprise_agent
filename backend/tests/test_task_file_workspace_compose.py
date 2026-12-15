@@ -128,6 +128,19 @@ def test_minio_credentials_and_connections_stop_at_file_service_boundary() -> No
     assert "FILE_STORAGE_LEGACY_ATTACHMENT_BUCKET" not in minio_init["environment"]
 
 
+def test_file_identity_registration_requires_migration_and_is_read_only_at_runtime() -> None:
+    services = _compose()["services"]
+    minio_init = services["minio-init"]
+    assert minio_init["depends_on"]["migrator"]["condition"] == "service_completed_successfully"
+    assert minio_init["command"] == ["files"]
+    mount = "file-storage-identity:/run/file-storage-identity"
+    assert mount in minio_init["volumes"]
+    assert mount + ":ro" in services["file-service"]["volumes"]
+    assert services["file-service"]["depends_on"]["minio-init"]["condition"] == (
+        "service_completed_successfully"
+    )
+
+
 def test_default_browser_evidence_uses_private_http_services() -> None:
     compose = _compose()
     services = compose["services"]

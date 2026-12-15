@@ -45,6 +45,8 @@
 
 ## 平台与构建
 
+- Ubuntu 原部署升级仍需核实原密钥目录和卷归属，验证录制令牌 ACL 预检、重建后的 tool-mcp 健康、file-service 就绪、历史附件读取及测试文件写入。重复启动确认不发生密钥轮换或身份漂移，勿记录凭据或摘要。
+
 - Windows 10/11 WSL2 实机仍待整套验收。按[部署检查表](operations/docker-deployment.md#实际验收)验证首次启动、管理网页构建与启停、完整 Job 和文件处理，记录目标主机版本和每项结果。
 - 真实 x86-64 Linux VM 仍待整套部署与负载验收。完成[部署检查表](operations/docker-deployment.md#实际验收)，记录实际资源配置、同步与检索长时间并发时的吞吐、时延和失败情况。现有 ARM 主机模拟 amd64 的结果见[本地兼容验证记录](operations/docker-compatibility-validation.md#未验证)。
 - MCP Inspector：取得 Linux CI 实际运行结果，并证明 Inspector 失败时镜像门禁不会放行。

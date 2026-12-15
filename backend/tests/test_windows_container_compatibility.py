@@ -537,6 +537,66 @@ def test_docker_acl_only_grants_each_secret_to_its_container_consumers(tmp_path:
     assert grants["runtime-grant-public.pem"] == {10002}
 
 
+@pytest.mark.parametrize(
+    ("change", "valid"),
+    [
+        ("", True),
+        ("owner_only", False),
+        ("world_readable", False),
+        ("masked", False),
+        ("extra_user", False),
+        ("missing_tool", False),
+        ("missing_api", False),
+    ],
+)
+def test_linux_recording_token_requires_restricted_acl(
+    tmp_path: Path, monkeypatch, change: str, valid: bool
+) -> None:
+    token = tmp_path / "custom token"
+    entries = {"user::r--", "user:0:r--", "user:10001:r--", "mask::r--", "group::---", "other::---"}
+    if change == "owner_only":
+        entries = {"user::rw-", "group::---", "other::---"}
+    if change == "world_readable":
+        entries = {"user::r--", "group::r--", "other::r--"}
+    if change == "masked":
+        entries.remove("mask::r--")
+        entries.add("mask::---")
+    if change == "extra_user":
+        entries.add("user:10009:r--")
+    if change == "missing_tool":
+        entries.remove("user:10001:r--")
+    if change == "missing_api":
+        entries.remove("user:0:r--")
+
+    def run(command):
+        assert command == ["getfacl", "-cnE", "--", str(token)]
+        return subprocess.CompletedProcess(command, 0, stdout="\n".join(entries) + "\n\n")
+
+    monkeypatch.setattr(deployment_check, "run", run)
+    if valid:
+        deployment_check.check_recording_token_acl(token, 1000)
+    else:
+        with pytest.raises(
+            deployment_check.CheckError, match="^recording_tool_token_acl_invalid$"
+        ) as exc:
+            deployment_check.check_recording_token_acl(token, 1000)
+        failure = deployment_check.check_failure(exc.value)
+        assert "--docker-acl" in failure["hint"] and str(token) not in str(failure)
+
+
+@pytest.mark.parametrize("host", ["Linux", "Darwin", "Windows"])
+def test_recording_token_acl_uses_effective_linux_mount(tmp_path, monkeypatch, host):
+    token = tmp_path / "override"
+    token.write_text("synthetic")
+    checked = []
+    monkeypatch.setattr(deployment_check.platform, "system", lambda: host)
+    monkeypatch.setattr(
+        deployment_check, "check_recording_token_acl", lambda path, owner: checked.append(path)
+    )
+    deployment_check.validate_secret_files({"recording_tool_bootstrap_token": {"file": str(token)}})
+    assert checked == ([token] if host == "Linux" else [])
+
+
 def _volume_config() -> dict:
     return {
         "name": "synthetic-project",

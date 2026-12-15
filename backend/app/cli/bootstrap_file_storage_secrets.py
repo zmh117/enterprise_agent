@@ -24,6 +24,10 @@ class FileStorageSecretBootstrapError(RuntimeError):
     """Safe local bootstrap failure that never contains credential material."""
 
 
+class FileStorageSecretConflict(FileStorageSecretBootstrapError):
+    """宿主机引导文件与平台已有密钥不一致。"""
+
+
 def _enabled() -> bool:
     return os.getenv("FILE_STORAGE_SECRET_BOOTSTRAP_ENABLED", "").lower() in {
         "1",
@@ -80,7 +84,7 @@ def bootstrap_secret(
     except Exception as exc:
         raise FileStorageSecretBootstrapError(f"existing {code} secret is not usable") from exc
     if not hmac.compare_digest(resolved.encode("utf-8"), value.encode("utf-8")):
-        raise FileStorageSecretBootstrapError(
+        raise FileStorageSecretConflict(
             f"existing {code} secret differs; explicit rotation is required"
         )
     return "preserved"
@@ -122,6 +126,12 @@ def main() -> int:
                 code=SECRET_KEY_CODE,
                 value=secret_key,
             )
+    except FileStorageSecretConflict:
+        print(
+            "FILE_STORAGE_SECRET_BOOTSTRAP_FAILED: 文件桶身份与平台不一致，"
+            "请核对 PLATFORM_SECRETS_DIR 并恢复原密钥对，不会自动轮换"
+        )
+        return 1
     except Exception:
         print(
             "FILE_STORAGE_SECRET_BOOTSTRAP_FAILED: "

@@ -50,7 +50,8 @@ Embedding、在线 Embedding、Docling 和数据库还会占用资源，6 CPU/3 
    `0700`，其他用户不增加权限。Compose 文件型 Secret 不会通过声明 `uid/gid/mode` 改变
    宿主文件所有权（见 [Compose Secret 文档](https://docs.docker.com/reference/compose-file/services/#secrets)），因此只设 `0400` 可能让非 root 容器无权读取。入口再复制到私有 tmpfs，
    副本固定为运行用户所有的 `0400`。此选项要求支持 POSIX ACL 的 Linux 文件系统；
-   不支持时失败，勿改为 `chmod 644`。不带此选项仍保持普通 owner-only 初始化模式。
+   不支持时失败，勿改为全员可读。不带此选项为普通 owner-only 初始化模式，
+   Linux 检测到主密钥或录制令牌已有 ACL 时会拒绝以普通模式重跑。
    宿主 rootless Docker 或 userns-remap 会改变 UID 映射，不在本次部署范围，应单独验证。
 
 2. 编辑 `.env`。固定 `COMPOSE_PROJECT_NAME`，填写高强度 `DINGTALK_RUNTIME_AUTH_TOKEN`、
@@ -160,6 +161,39 @@ docker compose exec -T postgres sh -c 'exec pg_restore --exit-on-error --single-
 项目标签、五个只读 bind 和一个只读源码卷的元数据，以 daemon bind 源路径及实际源码卷 Name 启动知识容器，以容器内路径构建
 镜像。[Docker bind mount 使用 daemon 主机路径](https://docs.docker.com/engine/storage/bind-mounts/)，
 不能把 `C:\...` 或某个 WSL 别名直接当成嵌套 Compose 的 Linux 源路径。
+
+### 文件桶身份恢复
+
+迁机时成套保留原项目名、数据库、Master Key、原密钥目录、`minio-data`、
+`file-storage-identity` 和 `evidence-storage-identity`。确认部署账号和 `PLATFORM_SECRETS_DIR`
+指向原目录。不要为了修复权限在新目录生成一套密钥。
+
+- 主 Compose 会等待 Migrator 成功才执行 `minio-init`。本地 bootstrap 开启时 Migrator 会核对原有平台密钥；关闭时它跳过此步骤，仍由文件服务核对配置引用、摘要和桶权限。
+- 出现身份冲突时，先恢复与平台相符的原 `file-storage-access-id` 和 `file-storage-secret-key`，核对平台引用、桶及卷归属。普通重建会保留原摘要。只缺摘要时，原受管身份验证成功即可重新登记。
+- **仅当确认原密钥对无误且旧摘要确实错误时**，备份后在维护窗口执行以下命令。MinIO 须已运行，避免与正常初始化并发。操作会验证受管身份用途和桶访问、重新应用该桶的受限策略及私有访问设置，再替换摘要。不会从数据库导出凭据，也不会轮换密钥。
+
+```sh
+docker compose run --rm --no-deps minio-init files --repair-identity
+docker compose up -d --no-deps --force-recreate file-service
+docker compose ps file-service
+```
+
+如果原密钥丢失或旧版从未配置受限身份，先恢复安全备份或安排显式轮换。不能仅凭一把密钥能访问桶就登记它，也不要手写摘要或删除卷。只有旧版未登记的预建桶或确认中断的首次配置才按[预建桶升级步骤](../../services/browser_evidence/README.md#存储与升级)处理。恢复后核对文件服务健康，并通过正常入口读回已有附件、写入测试文件。
+
+### Ubuntu 录制工具令牌权限
+
+Ubuntu 安装 `acl` 包。Linux 预检通过 `getfacl` 核对 Compose 实际挂载的令牌源文件。部署账号持有的 `0600` 通常会阻止 UID 10001 读取，`0444` 会向其他用户开放读取。两者都会触发 `recording_tool_token_acl_invalid`。
+
+默认目录可按升级步骤用 `--docker-acl` 补齐授权。若只修复已有令牌，或设置了 `RECORDING_TOOL_BOOTSTRAP_TOKEN_HOST_FILE`，用部署账号执行下列命令。请先把第一行改成真实的源文件路径，终端不会自动读取项目 `.env`。
+
+```sh
+token="$HOME/.config/enterprise-agent/recording-tool-bootstrap-token"
+test -f "$token" && test ! -L "$token" && test -s "$token" &&
+  setfacl --set u::r,g::---,o::---,u:0:r,u:10001:r -- "$token"
+python3 scripts/deployment_check.py check
+```
+
+保留原文件内容，父目录保持 `0700`。预检通过后，已退出或挂载源变更的 tool-mcp 可用 `docker compose up -d --no-deps --force-recreate tool-mcp` 重建。核对 `docker compose ps tool-mcp` 的健康状态。
 
 ### SVN 工作副本从 Windows 共享盘切换到 Docker 卷
 

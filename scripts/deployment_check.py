@@ -231,6 +231,37 @@ def validate_code_config(config: dict, *, require_code: bool = False) -> bool:
     return enabled
 
 
+def check_recording_token_acl(path: Path, owner: int) -> None:
+    """核对实际挂载源。Linux 的文件模式组位代表 ACL 掩码，无法单独证明谁能读。"""
+    try:
+        result = run(["getfacl", "-cnE", "--", str(path)])
+    except CheckError:
+        raise CheckError("recording_tool_acl_unavailable_install_acl") from None
+    entries = set(result.stdout.splitlines()) - {""}
+    required = {"user::r--", "group::---", "other::---", "mask::r--"}
+    consumers = {f"user:{uid}:r--" for uid in (0, 10001)}
+    # 指定 UID 恰好是文件所有者时，内核会使用 owner 权限。
+    allowed = required | consumers
+    required.update(consumers - {f"user:{owner}:r--"})
+    if not required <= entries <= allowed:
+        raise CheckError("recording_tool_token_acl_invalid")
+
+
+def validate_secret_files(secrets: dict) -> None:
+    for name, secret in secrets.items():
+        if "file" not in secret:
+            continue
+        path = Path(secret["file"])
+        try:
+            info = path.lstat()
+        except OSError:
+            raise CheckError("secret_file_missing:" + name) from None
+        if not path.is_absolute() or not stat.S_ISREG(info.st_mode) or not info.st_size:
+            raise CheckError("secret_file_invalid:" + name)
+        if name == "recording_tool_bootstrap_token" and platform.system() == "Linux":
+            check_recording_token_acl(path, info.st_uid)
+
+
 def validate_config(
     config: dict, *, require_code: bool = False, initialized_code: bool = True
 ) -> None:
@@ -257,16 +288,7 @@ def validate_config(
                 raise CheckError("deployment_root_mismatch")
         elif source != Path(config["secrets"][secret]["file"]):
             raise CheckError("controller_secret_path_mismatch")
-    for name, secret in config["secrets"].items():
-        if "file" not in secret:
-            continue
-        path = Path(secret["file"])
-        try:
-            info = path.lstat()
-        except OSError:
-            raise CheckError("secret_file_missing:" + name) from None
-        if not path.is_absolute() or not stat.S_ISREG(info.st_mode) or not info.st_size:
-            raise CheckError("secret_file_invalid:" + name)
+    validate_secret_files(config["secrets"])
     for key in KNOWLEDGE_VOLUMES:
         volume = config["volumes"][key]
         if volume.get("external") is not True or not re.fullmatch(
@@ -427,6 +449,16 @@ def docker_versions() -> tuple[str, str]:
     return architecture, version
 
 
+def check_failure(error: CheckError) -> dict[str, str]:
+    failure = {"status": "failed", "error_code": str(error)}
+    if str(error) == "recording_tool_token_acl_invalid":
+        failure["hint"] = (
+            "在原密钥目录使用 --docker-acl 修复录制令牌权限。"
+            "设置了 RECORDING_TOOL_BOOTSTRAP_TOKEN_HOST_FILE 时须单独修复实际文件。"
+        )
+    return failure
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -515,7 +547,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "failed", "error_code": "deployment_permission_denied"}))
         return 1
     except CheckError as exc:
-        print(json.dumps({"status": "failed", "error_code": str(exc)}, ensure_ascii=False))
+        print(json.dumps(check_failure(exc), ensure_ascii=False))
         return 1
     except (ValueError, KeyError, TypeError, OSError):
         print(json.dumps({"status": "failed", "error_code": "deployment_configuration_invalid"}))

@@ -180,6 +180,8 @@ services:
       - file-storage-identity:/run/file-storage-identity
     tmpfs: [/tmp]
     depends_on:
+      migrator:
+        condition: service_completed_successfully
       minio:
         condition: service_healthy
 

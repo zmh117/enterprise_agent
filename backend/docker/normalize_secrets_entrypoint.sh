@@ -57,8 +57,11 @@ for variable_name in $secret_file_variables; do
   if [ ! -e "$source_path" ] && [ ! -L "$source_path" ]; then
     continue
   fi
-  if [ -L "$source_path" ] || [ ! -f "$source_path" ] || [ ! -r "$source_path" ]; then
+  if [ -L "$source_path" ] || [ ! -f "$source_path" ]; then
     fail "$variable_name must reference a readable regular non-symlink file"
+  fi
+  if [ ! -r "$source_path" ]; then
+    fail "$variable_name 无法读取，请检查实际挂载源，Linux 上使用原密钥目录和 --docker-acl 修复权限"
   fi
 
   target_file=$target_dir/$variable_name

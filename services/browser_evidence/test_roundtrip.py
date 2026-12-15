@@ -18,6 +18,56 @@ from botocore.exceptions import ClientError
 repo = Path(__file__).resolve().parents[2]
 
 
+def check_file_identity(compose, base):
+    """只在本测试的临时目录和隔离卷上模拟迁机后目录选错、登记丢失及修复。"""
+    run = ("run", "--rm", "--no-deps", "-T")
+
+    def expect_rejected(*args, **kwargs):
+        result = compose(*run, "minio-init", "files", *args, check=False, **kwargs)
+        assert result.returncode != 0 and "MinIO 初始化失败" in result.stdout
+
+    def on_volume(command):
+        compose(
+            *run,
+            "--entrypoint",
+            "sh",
+            "minio-init",
+            "-ec",
+            "cd /run/file-storage-identity && " + command,
+        )
+
+    alternate = base / "alternate"
+    alternate.mkdir(mode=0o700)
+    for name, size in (("file-storage-access-id", 10), ("file-storage-secret-key", 20)):
+        (alternate / name).write_text(secrets.token_hex(size))
+        (alternate / name).chmod(0o400)
+    wrong = {"PLATFORM_SECRETS_DIR": str(alternate)}
+    expect_rejected(overrides=wrong)
+    on_volume("chmod 0600 access.sha256")
+    compose(*run, "minio-init")
+    compose(
+        *run,
+        "--user",
+        "10005:10005",
+        "--entrypoint",
+        "sh",
+        "minio-init",
+        "-ec",
+        "test -r /run/file-storage-identity/access.sha256",
+    )
+    on_volume("mv access.sha256 saved")
+    expect_rejected(overrides=wrong)
+    on_volume("test ! -e access.sha256")
+    compose(*run, "minio-init")
+    on_volume('test "$(cat access.sha256)" = "$(cat saved)"')
+    on_volume("printf invalid > access.sha256")
+    expect_rejected()
+    expect_rejected("--repair-identity", overrides=wrong)
+    on_volume('test "$(cat access.sha256)" = invalid')
+    compose(*run, "minio-init", "files", "--repair-identity")
+    on_volume('test "$(cat access.sha256)" = "$(cat saved)"')
+
+
 def check_bucket_quotas(compose):
     quota = compose(
         "run",
@@ -152,10 +202,11 @@ def main():
         base = Path(folder)
 
         # Use the system service definitions but only project-owned volumes, networks and ports.
-        # The separate File Service readiness gate is covered by the Compose and credential tests.
+        # 此隔离栈没有平台数据库。迁移和文件服务就绪依赖由主 Compose 测试覆盖。
         root = yaml.safe_load((repo / "docker-compose.yml").read_text())
         names = ("minio", "minio-init", "evidence-bucket-init", "evidence-loki", "evidence-alloy")
         services = {name: root["services"][name] for name in names}
+        del services["minio-init"]["depends_on"]["migrator"]
         del services["evidence-bucket-init"]["depends_on"]["file-service"]
         env.update(
             PLATFORM_SECRETS_DIR=folder,
@@ -227,7 +278,7 @@ def main():
                     if line.startswith("MinIO 初始化失败"):
                         print(line)
                 raise RuntimeError("Synthetic evidence Compose startup failed: " + up.stdout[-450:])
-            compose("run", "--rm", "--no-deps", "minio-init")
+            check_file_identity(compose, base)
             compose("run", "--rm", "--no-deps", "evidence-bucket-init")
             check_bucket_quotas(compose)
 

@@ -115,7 +115,8 @@ target。部署若改变 tag/digest、模型 artifact 或 Profile hash，必须�
 ## Secret 自举
 
 ```bash
-scripts/bootstrap_agent_runtime_secrets.sh /absolute/secret/directory
+# Linux / WSL 主 Compose
+sh scripts/bootstrap_agent_runtime_secrets.sh /absolute/secret/directory --docker-acl
 ```
 
 文档处理使用两个角色隔离文件：

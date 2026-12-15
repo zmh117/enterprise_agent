@@ -10,7 +10,9 @@
 
 升级到本版本时执行 `docker compose up -d --build`，让 API 加载 HTTP 客户端实现。原有证书目录和证据读写 URL 配置可以移除。首次部署或升级时需要可用的固定摘要 Loki、Alloy 镜像。
 
-**旧版文件服务升级**应先保留现有桶、卷和正在运行的管理入口。在维护窗口准备文件密钥，运行 `docker compose run --rm minio-init`，通过平台凭据管理的轮换操作将文件服务引用的两份 Secret 调整为新文件中的值，再更新文件服务和 Migrator。已有受治理值和本地 bootstrap 不同会阻断启动。文件服务访问系统 MinIO 时核对已配置身份的摘要，旧 root 身份会导致就绪失败。原先使用手工创建的 MinIO 用户时，也应切到本部署新建的受限身份。先确认文件服务就绪，并通过其正常入口读回已有附件、写入一个测试文件。共享部署要求文件服务使用系统地址 `http://minio:9000`。
+**旧版预建桶首次配置专用身份**。仅适用于已有桶、尚无文件桶身份登记且确认需要新建受限身份的部署。备份后保留运行中的 MinIO 与原管理入口。在维护窗口准备文件密钥，运行 `docker compose run --rm --no-deps minio-init files --provision-existing-bucket`，通过平台凭据管理的轮换操作将文件服务引用的两份 Secret 调整为新文件中的值，再更新文件服务和 Migrator。旧 root 身份会导致就绪失败。确认文件服务就绪，通过正常入口读回已有附件、写入测试文件。共享部署要求文件服务使用系统地址 `http://minio:9000`。
+
+已配置专用身份的环境应保留原密钥对和 `file-storage-identity` 卷。发生冲突时按[文件桶身份恢复](../../docs/operations/docker-deployment.md#文件桶身份恢复)处理，勿用预建桶命令绕过检查。
 
 ## 核对采集
 

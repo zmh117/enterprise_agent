@@ -16,7 +16,7 @@
 
 需要查询录制的应用应发布包含 `search_recording` 和 `get_recording_evidence` 的 Agent，并给使用者的角色授予应用及这两个工具的权限。只有运行中的已绑定 Job 能检索其录制。File Service 把分片写入 MinIO，平台保存查询索引。检索和读取明细使用不同权限，读取单条明细时，平台对具体 Job、执行次数与证据签发短期内部授权。插件用户继续使用系统账号。
 
-升级已有 Compose 环境时，管理员先对当前部署使用的凭据目录运行 `scripts/bootstrap_agent_runtime_secrets.sh`。新增的录制服务凭据只供 API 和 tool-mcp 使用。将 migrator、API、File Service、tool-mcp、管理前端、Agent Worker、Job Dispatch Worker 及两个 Python Runtime 更新到同一版本，由 migrator 升至 164。Job Dispatch Worker 也会核对工具契约，旧镜像会使已受理的提问等待重试。
+升级已有 Compose 环境时，管理员先对当前部署使用的凭据目录运行 `scripts/bootstrap_agent_runtime_secrets.sh`。Linux / WSL 部署须带 `--docker-acl`，自定义令牌文件按[录制工具令牌权限](../../../docs/operations/docker-deployment.md#ubuntu-录制工具令牌权限)处理。新增的录制服务凭据只供 API 和 tool-mcp 使用。将 migrator、API、File Service、tool-mcp、管理前端、Agent Worker、Job Dispatch Worker 及两个 Python Runtime 更新到同一版本，由 migrator 升至 164。Job Dispatch Worker 也会核对工具契约，旧镜像会使已受理的提问等待重试。
 
 迁移 164 建立录制、分片回执、索引及会话和 Job 引用。初始化的 JSON 清单最多 1 MiB，每片展开后最多 1 MiB，每个录制版本最多 256 MiB、100 万行。在同一平台来源下，每位用户可同时暂存 32 个录制版本，累计最多 512 MiB，暂存期为 24 小时。重复初始化沿用原到期时间。
 

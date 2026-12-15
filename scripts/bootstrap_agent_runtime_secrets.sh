@@ -52,6 +52,19 @@ for existing_file in "$private_key" "$public_key" "$probe_token" \
   fi
 done
 
+# 普通 chmod 会把已有 ACL 的 mask 清零，导致容器重建后无法再读取令牌。
+if [ -z "$docker_acl" ] && [ "$(uname -s)" = Linux ]; then
+  python3 - "$master_key" "$recording_tool_bootstrap_token" <<'PY'
+import os
+import sys
+
+for path in sys.argv[1:]:
+    if os.path.exists(path) and "system.posix_acl_access" in os.listxattr(path):
+        sys.exit("已有文件访问 ACL，请使用原密钥目录和 --docker-acl 重新执行，避免移除容器读取权限")
+PY
+  echo "Linux Docker Compose 部署请使用 --docker-acl，普通初始化仅允许文件所有者访问" >&2
+fi
+
 for temporary_key in "$principal_public_der"; do
   if [ -e "$temporary_key" ]; then
     echo "refusing to use stale temporary key material: $temporary_key" >&2
