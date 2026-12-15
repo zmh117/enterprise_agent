@@ -239,8 +239,12 @@ CMD ["python", "-m", "services.knowledge_mcp_server.app"]
 
 FROM api-server AS ones-mcp
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends subversion \
-    && rm -rf /var/lib/apt/lists/*
+ARG TARGETARCH
+RUN --mount=type=cache,id=ones-mcp-apt-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+    sed -i 's|http://deb.debian.org/|https://deb.debian.org/|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=3 update --error-on=any \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends subversion \
+    && svn --version --quiet
 COPY services /app/services
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r /tmp/platform-requirements/base.txt -r /tmp/platform-requirements/database.txt \

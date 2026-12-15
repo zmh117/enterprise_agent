@@ -3,8 +3,6 @@
 import json
 import os
 from pathlib import Path
-import shlex
-import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -12,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from backend.tests.support.image_files import copy_image_app
 from backend.tests.test_knowledge_compose import compose_cli as compose_cli_fixture
 
 compose_cli = compose_cli_fixture
@@ -284,22 +283,7 @@ def test_mcp_image_copy_whitelist_imports_without_platform_bootstrap(tmp_path):
     stage = dockerfile.split("FROM python-deps AS knowledge-mcp\n", 1)[1].split("\nFROM ", 1)[0]
     assert "USER 10008:10008" in stage
     assert 'CMD ["python", "-m", "services.knowledge_mcp_server.app"]' in stage
-    for line in stage.splitlines():
-        if not line.startswith("COPY "):
-            continue
-        _, source_name, target = shlex.split(line)
-        source = ROOT / source_name
-        destination = tmp_path / target.removeprefix("/app/")
-        destination.mkdir(parents=True, exist_ok=True)
-        if source.is_dir():
-            shutil.copytree(
-                source,
-                destination,
-                dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns("__pycache__"),
-            )
-        else:
-            shutil.copy2(source, destination / source.name)
+    copy_image_app("knowledge-mcp", tmp_path)
     assert not (tmp_path / "backend/app/bootstrap.py").exists()
     assert not (tmp_path / "services/ones_mcp_server").exists()
     result = subprocess.run(

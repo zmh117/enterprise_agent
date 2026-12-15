@@ -1,14 +1,12 @@
 """知识使用既有聊天模型；权限、工具依赖和镜像隔离保持有效。"""
 
-from pathlib import Path
 import json
-import shlex
-import shutil
 import subprocess
 import sys
 from textwrap import dedent
 import pytest
 from app.shared.exceptions import AppError, NonRetryableExecutionError
+from backend.tests.support.image_files import copy_image_app
 from backend.tests.test_agent_profile_model_connections import (
     container,
     agent_config,
@@ -153,44 +151,11 @@ def test_worker_rechecks_current_grants_before_model_or_summary(job_fixture, mon
         builder.build(job)
 
 
-def app_copy_instructions(dockerfile, stage):
-    stages = {}
-    copies = []
-    for line in dockerfile.splitlines():
-        if line.startswith("FROM "):
-            parent, _, name = line.removeprefix("FROM ").partition(" AS ")
-            copies = stages.get(parent, []).copy()
-            if name:
-                stages[name] = copies
-        elif line.startswith("COPY "):
-            _, *sources, target = shlex.split(line)
-            if target.startswith("/app/"):
-                copies.append((sources, target))
-    return stages[stage]
-
-
 @pytest.mark.parametrize("stage", ["python-agent-runtime", "agent-worker"])
 def test_image_copy_whitelist_can_import_boundary_without_expanding_runtime_business_modules(
     tmp_path, stage
 ):
-    root = Path(__file__).resolve().parents[2]
-    for sources, target in app_copy_instructions((root / "backend/Dockerfile").read_text(), stage):
-        destination = tmp_path / target.removeprefix("/app/")
-        for pattern in sources:
-            matches = list(root.glob(pattern))
-            assert matches, pattern
-            for source in matches:
-                if source.is_dir():
-                    shutil.copytree(
-                        source,
-                        destination,
-                        dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns("__pycache__"),
-                    )
-                else:
-                    file = destination / source.name if target.endswith("/") else destination
-                    file.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, file)
+    copy_image_app(stage, tmp_path)
     command = "import app.bootstrap; import app.workers.agent_job_worker"
     if stage == "python-agent-runtime":
         command = dedent("""
