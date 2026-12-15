@@ -4,7 +4,9 @@ Runtime supports the installed SVN working-copy format 31. Unknown formats fail
 closed. Only bounded candidates and validated text reach invocation-local search.
 """
 
-from collections import OrderedDict
+from copy import deepcopy
+from dataclasses import dataclass
+import zlib
 from contextlib import contextmanager, nullcontext
 from collections.abc import Callable, Iterator
 from hashlib import sha1, sha256
@@ -20,11 +22,16 @@ from app.modules.knowledge.domain.code_text import decode_source
 from app.modules.knowledge.domain.code_answers import code_path, path_in_scope
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
 from app.modules.knowledge.infrastructure.code_checkout_identity import CheckoutIdentity
-from app.modules.knowledge.infrastructure.code_source import _read_beneath
+from app.modules.knowledge.infrastructure.code_source import (
+    FileStamp,
+    file_stamp,
+    stamp_beneath,
+    read_stamped,
+)
 
 MAX_FILE = 15 * 1024 * 1024
-SEARCH_CACHE_BYTES = 32 * 1024 * 1024
-SEARCH_CACHE_ENTRIES = 4096
+SEARCH_CACHE_BYTES = 96 * 1024 * 1024
+SEARCH_CACHE_ENTRIES = 16384
 
 
 def svn_properties(raw: bytes | None) -> dict[str, str]:  # noqa: C901
@@ -91,11 +98,28 @@ def svn_properties(raw: bytes | None) -> dict[str, str]:  # noqa: C901
         raise CodeKnowledgeError("CODE_CHECKOUT_METADATA_INVALID") from None
 
 
+@dataclass(frozen=True, slots=True)
+class _IndexedFile:
+    pristine_path: str
+    pristine: FileStamp
+    working: FileStamp
+    content: bytes
+    compressed: bool
+
+    def unchanged(self, root: Path, path: str) -> bool:
+        return (
+            stamp_beneath(root, path) == self.working
+            and stamp_beneath(root, self.pristine_path) == self.pristine
+        )
+
+
 class CodeCheckoutReader:
     def __init__(self, root: Path, grant: dict[str, Any]) -> None:
         self.grant = grant
         # Only the mount's serialized Grep path uses this cache. Read evidence never does.
-        self._normalized: OrderedDict[tuple[bytes, bytes, bytes], bytes] = OrderedDict()
+        self._index: dict[str, _IndexedFile] = {}
+        self._scope: tuple[FileStamp, dict[str, Any]] | None = None
+        self.index_hits = 0
         self._cache_size = 0
         self.root = root / code_path(grant["directory"])
         self.identity = CheckoutIdentity(self.root, grant["physical_key"])
@@ -105,7 +129,7 @@ class CodeCheckoutReader:
         self.identity.check()
 
     @contextmanager
-    def _metadata(self) -> Iterator[sqlite3.Connection]:
+    def _metadata(self, *, search: bool = False) -> Iterator[sqlite3.Connection]:
         self._identity()
         directory = None
         metadata = None
@@ -134,17 +158,19 @@ class CodeCheckoutReader:
             connection.execute("PRAGMA trusted_schema=OFF")
             if connection.execute("PRAGMA user_version").fetchone()[0] != 31:
                 raise CodeKnowledgeError("CODE_CHECKOUT_FORMAT_UNSUPPORTED")
+            if search:
+                scope = (file_stamp(before), deepcopy(self.grant))
+                if scope != self._scope:
+                    self._index.clear()
+                    self._cache_size = 0
+                    self._scope = scope
             yield connection
             after = os.fstat(descriptor)
             live = os.stat(self.root / ".svn/wc.db", follow_symlinks=False)
             self._identity()
             if not os.path.samestat(live, after):
                 raise CodeKnowledgeError("CODE_CHECKOUT_CHANGED")
-            if (before.st_ino, before.st_size, before.st_mtime_ns) != (
-                after.st_ino,
-                after.st_size,
-                after.st_mtime_ns,
-            ):
+            if file_stamp(before) != file_stamp(after):
                 raise CodeKnowledgeError("CODE_CHECKOUT_CHANGED")
         except PermissionError:
             raise CodeKnowledgeError("CODE_CHECKOUT_PERMISSION_DENIED") from None
@@ -280,48 +306,50 @@ class CodeCheckoutReader:
     @contextmanager
     def search_session(self) -> Iterator[Callable[[str], bytes]]:
         """One pinned, checked SVN metadata handle for a bounded scan."""
-        with self._metadata() as conn:
+        with self._metadata(search=True) as conn:
 
             def load(path: str) -> bytes:
+                entry = self._index.get(path)
+                if entry is not None and entry.unchanged(self.root, path):
+                    self.index_hits += 1
+                    return zlib.decompress(entry.content) if entry.compressed else entry.content
+                if entry is not None:
+                    self._cache_size -= len(self._index.pop(path).content)
                 row = self.tracked(path, metadata=conn)
-                pristine, working = self._verified_pair(path, row)
-                props = row["properties"]
-                if props is not None and (not isinstance(props, bytes) or len(props) > 65536):
-                    raise CodeKnowledgeError("CODE_CHECKOUT_METADATA_INVALID")
-                key = (
-                    sha256(pristine).digest(),
-                    sha256(working).digest(),
-                    sha256(props).digest() if props is not None else b"",
-                )
-                if key in self._normalized:
-                    self._normalized.move_to_end(key)
-                    return self._normalized[key]
-                text, _ = self._normalize(pristine, working, props)
+                pristine, working, base, base_stamp, live_stamp = self._verified_pair(path, row)
+                text, _ = self._normalize(pristine, working, row["properties"])
                 raw = text.encode("utf-8")
-                if len(raw) <= SEARCH_CACHE_BYTES:
-                    while self._normalized and (
-                        self._cache_size + len(raw) > SEARCH_CACHE_BYTES
-                        or len(self._normalized) >= SEARCH_CACHE_ENTRIES
-                    ):
-                        self._cache_size -= len(self._normalized.popitem(last=False)[1])
-                    self._normalized[key] = raw
-                    self._cache_size += len(raw)
+                # Keep a stable working set on oversized trees. Sequential scans
+                # must not evict all the entries the next pass will need.
+                if (
+                    len(self._index) < SEARCH_CACHE_ENTRIES
+                    and self._cache_size < SEARCH_CACHE_BYTES
+                ):
+                    packed = zlib.compress(raw, 1) if len(raw) >= 1024 else raw
+                    compressed = len(packed) < len(raw)
+                    content = packed if compressed else raw
+                    if self._cache_size + len(content) <= SEARCH_CACHE_BYTES:
+                        self._index[path] = _IndexedFile(
+                            base, base_stamp, live_stamp, content, compressed
+                        )
+                        self._cache_size += len(content)
                 return raw
 
             yield load
 
-    def _verified_pair(self, path: str, row: dict[str, Any]) -> tuple[bytes, bytes]:
+    def _verified_pair(
+        self, path: str, row: dict[str, Any]
+    ) -> tuple[bytes, bytes, str, FileStamp, FileStamp]:
         checksum = row["checksum"]
         if not isinstance(checksum, str) or not re.fullmatch(r"\$sha1\$[0-9a-f]{40}", checksum):
             raise CodeKnowledgeError("CODE_CHECKOUT_METADATA_INVALID")
         checksum = checksum.removeprefix("$sha1$")
-        pristine = _read_beneath(
-            self.root, f".svn/pristine/{checksum[:2]}/{checksum}.svn-base", MAX_FILE
-        )
-        if sha1(pristine).hexdigest() != checksum:  # SVN format-31's own content address.
+        base = f".svn/pristine/{checksum[:2]}/{checksum}.svn-base"
+        pristine, base_stamp = read_stamped(self.root, base, MAX_FILE)
+        if sha1(pristine).hexdigest() != checksum:
             raise CodeKnowledgeError("CODE_CHECKOUT_PRISTINE_CHANGED")
-        working = _read_beneath(self.root, path, MAX_FILE)
-        return pristine, working
+        working, live_stamp = read_stamped(self.root, path, MAX_FILE)
+        return pristine, working, base, base_stamp, live_stamp
 
     @staticmethod
     def _normalize(pristine: bytes, working: bytes, props: bytes | None) -> tuple[str, str]:
@@ -364,7 +392,7 @@ class CodeCheckoutReader:
 
     def verified_text(self, path: str) -> dict[str, Any]:
         row = self.tracked(path)
-        pristine, working = self._verified_pair(path, row)
+        pristine, working, _, _, _ = self._verified_pair(path, row)
         text, encoding = self._normalize(pristine, working, row["properties"])
         return dict(
             text=text,

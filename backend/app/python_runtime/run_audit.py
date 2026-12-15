@@ -127,6 +127,8 @@ class RunAuditRecorder:
                         "prepare_ms",
                         "lock_wait_ms",
                         "scanned_files",
+                        "reused_files",
+                        "verified_files",
                         "scan_bytes",
                         "batches",
                         "retained_files",

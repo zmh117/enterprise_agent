@@ -14,6 +14,7 @@ from app.python_runtime.file_mcp_bridge import safe_meta
 from app.modules.knowledge.domain.code_answers import code_path
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
 from app.python_runtime.code_checkout_reader import CodeCheckoutReader
+from app.python_runtime.code_investigation import CodeInvestigation
 from app.python_runtime.code_source_search import SourceSearchBatch
 from app.python_runtime.code_search_options import search_options
 from app.python_runtime.code_answer_finalization import CodeAnswerFinalization
@@ -49,6 +50,7 @@ class CodeSourceMount:
         self._started: dict[str, float] = {}
         self._metrics: dict[str, dict[str, int]] = {}
         self.evidence: deque[str] = deque(maxlen=8)
+        self.progress = CodeInvestigation()
         self.resume_pending = False
 
     def start_monitor(self) -> None:
@@ -240,6 +242,8 @@ class CodeSourceMount:
             if batch is not None:
                 self._metrics[call_id].update(
                     scanned_files=batch.scanned,
+                    reused_files=batch.reused_files,
+                    verified_files=batch.scanned - batch.reused_files,
                     scan_bytes=batch.scan_bytes,
                     batches=batch.batches,
                     retained_files=len(batch.paths),
@@ -298,7 +302,7 @@ class CodeSourceMount:
             name = observed["tool"]
             if name == "Grep":
                 self.reader.identity.check()
-                return self.searches[call_id].render(response)
+                return self.searches[call_id].render(response, progress=self.progress)
             if name == "Read":
                 # Only the real SDK text-Read output structure is accepted. A shape
                 # mismatch raises and is blocked by the fail-closed PostToolUse hook.
@@ -347,7 +351,13 @@ class CodeSourceMount:
                         + "; lines "
                         + str(data["line_start"])
                         + "-"
-                        + str(data["line_end"]),
+                        + str(data["line_end"])
+                        + self.progress.read(
+                            args["file_path"],
+                            data["line_start"],
+                            data["line_end"],
+                            recorded["evidence_id"],
+                        ),
                     }
                 }
             # Search output contains only authorized tracked filenames, no excerpts.
@@ -414,6 +424,7 @@ class CodeSourceMount:
                     raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
                 self.reader = CodeCheckoutReader(self.volume_root, grant)
                 self.evidence.clear()
+                self.progress = CodeInvestigation()
                 self.resume_pending = False
             else:
                 self.reader.identity.check()
@@ -450,5 +461,6 @@ class CodeSourceMount:
             self.grant = None
             self.reader = None
             self.evidence.clear()
+            self.progress = CodeInvestigation()
             self.resume_pending = False
         return result

@@ -32,13 +32,19 @@ async def main():  # noqa: PLR0915
         manager = JobSandboxManager(root / "jobs")
         sandbox = manager.create("synthetic-sdk-job")
         mount = CodeSourceMount(
-            root=root / "sources", capability={}, check=lambda _: deepcopy(reader.grant)
+            root=root / "sources",
+            capability={},
+            check=lambda request: (
+                {"evidence_id": "ev-" + request["evidence"]["tool_call_id"], "svn_revision": 7}
+                if request["action"] == "evidence"
+                else deepcopy(reader.grant)
+            ),
         )
         mount.reader, mount.grant = reader, reader.grant
         sandbox.source_mount = mount
         sdk = load_claude_agent_sdk()
         tools = ("Read", "Glob", "Grep", "Write")
-        context = SimpleNamespace(effective_tool_names=tools, mcp_bindings=())
+        context = SimpleNamespace(effective_tool_names=tools, mcp_bindings=(), timeout_seconds=60)
         calls, turns = ToolCallBudget(20), TurnBudget(10, 20, tools)
         hooks = _code_source_hook_options(sdk, sandbox, context, calls, turns)
         after = hooks["hooks"]["PostToolUse"][0].hooks[0]
@@ -91,6 +97,10 @@ async def main():  # noqa: PLR0915
                 )
             ],
             [
+                ("Read", {"file_path": str(reader.root / "src" / name), "offset": 1, "limit": 3})
+                for name in ("Review.cpp", "订单.cpp")
+            ],
+            [
                 (
                     "Write",
                     {
@@ -113,6 +123,7 @@ async def main():  # noqa: PLR0915
                     prompt="Execute synthetic tool test.",
                     options=ClaudeAgentOptions(
                         model="synthetic",
+                        include_partial_messages=True,
                         system_prompt="Synthetic fixture test.",
                         cwd=str(sandbox.path),
                         env={
@@ -151,7 +162,10 @@ async def main():  # noqa: PLR0915
             assert (sandbox.path / "work/notes/findings.md").exists(), (decisions, tool_results)
             assert not (sandbox.path / "outputs/forbidden.md").exists()
             assert not list((sandbox.path / ".code-search").glob("**/*.md"))
-            assert calls.attempted == 6 and turns.snapshot()["exempt"] == 4
+            advice = results[1]["hookSpecificOutput"]["additionalContext"]
+            assert "#1 L2 offset=1" in advice and "#2 L2 offset=1" in advice
+            assert len(mount.evidence) == 2 and reader.index_hits == 4
+            assert calls.attempted == 8 and turns.snapshot()["exempt"] == 5
             print(
                 json.dumps(
                     {
@@ -159,6 +173,8 @@ async def main():  # noqa: PLR0915
                         "searched_files": 2,
                         "gb18030_chinese_match": True,
                         "notes_write_read": True,
+                        "parallel_verified_reads": len(mount.evidence),
+                        "verified_search_reuse": reader.index_hits,
                         "outside_notes_denied": True,
                         "search_cache_cleaned": True,
                         "turn_budget": turns.snapshot(),

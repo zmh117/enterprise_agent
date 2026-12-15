@@ -707,3 +707,229 @@ def test_read_defaults_remain_overridable_and_evidence_is_rechecked(setup, monke
     assert mount.authorize("Read", {**args, "limit": 400})["limit"] == 400
     calls.clear()
     asyncio.run(run())
+
+
+def test_index_reuses_large_verified_content_without_rereading_or_changing_proof(
+    setup, monkeypatch
+):
+    import app.python_runtime.code_checkout_reader as module
+
+    reader, sandbox, mount = setup
+    add_file(reader, "src/target.cpp", b"// header\n" * 1400 + b"late_test\n")
+    expected = reader.read("src/target.cpp", 1400, 2)
+    reads = []
+    read = module.read_stamped
+
+    def count(*args):
+        reads.append(1)
+        return read(*args)
+
+    monkeypatch.setattr(module, "read_stamped", count)
+    for i, pattern in enumerate(("late_test", "missing|late_test", "late_t.st")):
+        batch = SourceSearchBatch(sandbox, reader, search_options({"pattern": pattern}))
+        try:
+            batch.prepare("src")
+            assert batch.reused_files == (3 if i else 0)
+            assert batch.first_lines == {str(reader.root / "src/target.cpp"): 1401}
+            assert len(reads) == 6
+        finally:
+            batch.close()
+    assert reader.read("src/target.cpp", 1400, 2) == expected and len(reads) == 8
+    assert sandbox.usage() == (0, 0)
+
+
+@pytest.mark.parametrize("change", ["mtime_reset", "pristine", "db", "link", "scope"])
+def test_warm_index_rechecks_file_pristine_grant_and_database(setup, change):
+    import os
+    import sqlite3
+    from hashlib import sha1
+
+    reader, sandbox, _ = setup
+    path = "src/Review.cpp"
+    with reader.search_session() as load:
+        assert load(path)
+    target = reader.root / path
+    before = target.stat()
+    raw = target.read_bytes()
+    if change == "mtime_reset":
+        target.write_bytes(raw.replace(b"review", b"forged"))
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    elif change == "pristine":
+        checksum = sha1(raw).hexdigest()
+        (reader.root / f".svn/pristine/{checksum[:2]}/{checksum}.svn-base").write_bytes(b"bad")
+    elif change == "db":
+        with sqlite3.connect(reader.root / ".svn/wc.db") as db:
+            db.execute("UPDATE NODES SET revision=8 WHERE local_relpath=?", (path,))
+    elif change == "link":
+        target.unlink()
+        target.symlink_to(reader.root / "src/订单.cpp")
+    else:
+        reader.grant["allowed_paths"] = ["other"]
+    with pytest.raises(CodeKnowledgeError):
+        with reader.search_session() as load:
+            load(path)
+    assert sandbox.usage() == (0, 0)
+
+
+def test_cache_full_and_warm_byte_budget_preserve_coverage(setup, monkeypatch):
+    import app.python_runtime.code_checkout_reader as module
+    import app.python_runtime.code_source_search as search
+
+    reader, sandbox, _ = setup
+    monkeypatch.setattr(module, "SEARCH_CACHE_ENTRIES", 1)
+    for i in range(3):
+        if i == 2:
+            monkeypatch.setattr(search, "MAX_SCAN_BYTES", 1)
+        batch = SourceSearchBatch(sandbox, reader, search_options({"pattern": "发布"}))
+        try:
+            batch.prepare("src")
+            if i < 2:
+                assert len(batch.paths) == 2 and batch.reused_files == i
+            else:
+                assert batch.stopped_reason == "byte_budget" and not batch.paths
+                assert "complete=false" in str(batch.render({"filenames": []}))
+            assert len(reader._index) == 1
+        finally:
+            batch.close()
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"^alpha$",
+        r"^Alph[ab]$",
+        r"\bALPHA\b",
+        r"\Aalpha",
+        r"(?i)alpha",
+        r"不存在|没有",
+        r"^$",
+        r"alpha\s*$",
+        r"^\w+_rule$",
+    ],
+)
+def test_batch_prefilter_agrees_with_individual_rg_files(setup, pattern):
+    reader, sandbox, _ = setup
+    for i, text in enumerate(["alpha", "Alpha\n", "alpha\n\n", "alpha_rule\n", ""]):
+        add_file(
+            reader,
+            f"src/F{i}.ts",
+            (text + "// abcdefghijklmnop\n" * 200 if i > 0 else text).encode(),
+        )
+
+    def run(full):
+        batch = SourceSearchBatch(
+            sandbox, reader, search_options({"pattern": pattern, "-i": True, "glob": "*.ts"})
+        )
+        if full:
+            batch._prefilter = lambda candidates, deadline: candidates
+        try:
+            batch.prepare("src")
+            return batch.first_lines, batch.skipped, batch.scanned, batch.stopped_reason
+        finally:
+            batch.close()
+
+    assert run(True) == run(False)
+    assert sandbox.usage() == (0, 0)
+
+
+def test_source_control_char_classification_is_unchanged():
+    from app.modules.knowledge.domain.code_text import decode_source
+
+    for value in range(128):
+        data = bytes([value])
+        if value < 9 or 13 < value < 32:
+            with pytest.raises(CodeKnowledgeError, match="CODE_SOURCE_BINARY"):
+                decode_source(data)
+        else:
+            assert decode_source(data)[0] == chr(value)
+
+
+def test_navigation_links_current_read_evidence_and_keeps_incomplete_search_open(setup):
+    reader, sandbox, mount = setup
+    add_file(reader, "src/other.dat", b"\0")
+    add_file(reader, "src/last.cpp", b"// setup\n" * 45 + b"releaseRule();\n")
+    checks = []
+
+    def check(request):
+        checks.append(request["action"])
+        if request["action"] == "evidence":
+            return {"evidence_id": "ev-unique", "svn_revision": 7}
+        return deepcopy(reader.grant)
+
+    mount.check = check
+
+    async def grep(key):
+        await mount.before_native(
+            "Grep",
+            {
+                "path": "source/src",
+                "pattern": "releaseRule|missing",
+                "output_mode": "files_with_matches",
+            },
+            key,
+        )
+        batch = mount.searches[key]
+        files = [str(sandbox.path / p) for p in batch.paths]
+        original = await mount.after_native(key, {"filenames": files})
+        payload = original["hookSpecificOutput"]
+        assert payload["updatedToolOutput"]["filenames"] == [str(reader.root / "src/last.cpp")]
+        msg = payload["additionalContext"]
+        assert "complete=false" in msg and "other.dat" not in msg
+        assert "releaseRule" not in msg
+        return msg
+
+    async def run():
+        initial = await grep("g1")
+        assert "#1 L46 offset=26" in initial
+        assert "ev-unique" not in initial and "evidence" not in checks
+        args = await mount.before_native(
+            "Read", {"file_path": "source/src/last.cpp", "offset": 26, "limit": 40}, "r"
+        )
+        output = await mount.after_native(
+            "r",
+            {
+                "type": "text",
+                "file": {
+                    "filePath": args["file_path"],
+                    "content": "fixture",
+                    "numLines": 21,
+                    "startLine": 26,
+                    "totalLines": 46,
+                },
+            },
+        )
+        assert (
+            "releaseRule();" in output["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"]
+        )
+        again = await grep("g2")
+        assert "#1 L46 已有 ev-unique" in again and "相同检索" in again and "覆盖不完整" in again
+        assert checks.count("evidence") == 1
+        assert await mount.before_native(
+            "Read", {"file_path": "source/src/last.cpp", "offset": 1, "limit": 46}, "expand"
+        )
+        await mount.failed("expand")
+        assert sandbox.usage() == (0, 0)
+
+    asyncio.run(run())
+
+
+def test_progress_is_scoped_bounded_and_does_not_hide_other_branches(setup):
+    from app.python_runtime.code_investigation import CodeInvestigation
+    from app.python_runtime.code_search_options import search_options
+
+    first = CodeInvestigation()
+    second = CodeInvestigation()
+    first.read("a.cpp", 1, 5, "ev-a")
+    places = [("b.cpp", 4), ("a.cpp", 5), ("c.cpp", 100)]
+    args = search_options({"pattern": "synthetic_only"})
+    hint = first.search(args, 7000, places, False)
+    assert "#1 L4 offset=1" in hint and "#2 L5 已有 ev-a" in hint
+    assert "#3 L100 offset=80" in hint and "并行 Read" in hint
+    assert "ev-a" not in second.search(args, 7000, places, False)
+    assert "ev-a" not in first.search(args, 7000, [("a.cpp", 6)], False)
+    follow = first.search({**args, "pattern": "follow_up"}, 7000, places, True)
+    assert "合并" in follow and "覆盖不完整" in follow
+    assert "synthetic_only" not in follow and "follow_up" not in follow
+    for n in range(50):
+        first.read("some.cpp", 1, 5, f"recent-{n}")
+    assert "ev-a" not in first.search(args, 7000, places, True)
