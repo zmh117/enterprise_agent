@@ -21,13 +21,6 @@ import { KnowledgeOperationsPanel } from "./knowledge-operations-panel"
 import { CodeResourceEditor, CreateCodeResource } from "./code-resource-editor"
 import { useKnowledgeOperations } from "../application/knowledge-operations-query"
 import { useKnowledgeStorage } from "@/contexts/platform-governance/application/knowledge-storage-query"
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetDescription,
-} from "@/components/ui/sheet"
 import { FormDialog } from "@/shared/presentation/form-dialog"
 import {
   AlertDialog,
@@ -349,24 +342,19 @@ export function KnowledgeResourcesPage({ tabs }: { tabs?: ReactNode }) {
               </div>
             </FormDialog>
           )}
-          <Sheet
-            open={Boolean(editing)}
-            onOpenChange={(open) => {
-              if (!open && !pending) setEditing(undefined)
-            }}
-          >
-            <SheetContent className="overflow-y-auto sm:max-w-xl">
-              <SheetHeader>
-                <SheetTitle>知识资源详情与草稿</SheetTitle>
-                <SheetDescription>
-                  根据知识库类型配置来源和索引，验证后发布。
-                </SheetDescription>
-              </SheetHeader>
-              <div className="grid gap-4 px-4 pb-6">
+          {editing && (
+            <FormDialog
+              key={`${editing.id}:${editorGeneration}`}
+              title="知识资源详情与草稿"
+              description="根据知识库类型配置来源和索引，验证后发布。"
+              wide
+              pending={pending}
+              onClose={() => setEditing(undefined)}
+            >
+              <div className="grid grid-cols-1 gap-4">
                 <KnowledgeError error={mutation.error} />
-                {editing?.kind === "code" ? (
+                {editing.kind === "code" ? (
                   <CodeResourceEditor
-                    key={`${editing.id}:${editorGeneration}`}
                     resource={editing}
                     canManage={canManage}
                     pending={pending}
@@ -374,21 +362,17 @@ export function KnowledgeResourcesPage({ tabs }: { tabs?: ReactNode }) {
                     reload={reloadEditor}
                   />
                 ) : (
-                  editing && (
-                    <KnowledgeResourceEditor
-                      key={`${editing.id}:${editorGeneration}`}
-                      resource={editing}
-                      data={data}
-                      canManage={canManage}
-                      pending={pending}
-                      execute={execute}
-                      confirm={confirm}
-                      reload={reloadEditor}
-                    />
-                  )
+                  <KnowledgeResourceEditor
+                    resource={editing}
+                    data={data}
+                    canManage={canManage}
+                    pending={pending}
+                    execute={execute}
+                    confirm={confirm}
+                    reload={reloadEditor}
+                  />
                 )}
                 {canManage &&
-                  editing &&
                   editing.status !== "archived" &&
                   (editing.status === "disabled" || !editing.published) && (
                     <Button
@@ -415,8 +399,8 @@ export function KnowledgeResourcesPage({ tabs }: { tabs?: ReactNode }) {
                     </Button>
                   )}
               </div>
-            </SheetContent>
-          </Sheet>
+            </FormDialog>
+          )}
         </>
       )}
       <details className="min-w-0 rounded-xl border bg-card p-4">

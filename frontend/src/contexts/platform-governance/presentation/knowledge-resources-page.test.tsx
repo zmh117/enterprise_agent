@@ -344,6 +344,29 @@ describe("知识资源管理", () => {
       storage,
     }
   }
+  it("详情弹窗在关闭前默认继续填写，确认放弃后才清除本地输入", async () => {
+    const f = setup()
+    f.render()
+    const dialog = await openResource()
+    expect(dialog).toHaveAttribute("data-slot", "form-dialog")
+    const index = within(dialog).getByLabelText("已就绪向量索引")
+    fireEvent.change(index, { target: { value: "index2" } })
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }))
+
+    const keep = await screen.findByRole("button", { name: "继续填写" })
+    await waitFor(() => expect(keep).toHaveFocus())
+    fireEvent.click(keep)
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+    expect(index).toHaveValue("index2")
+
+    fireEvent.keyDown(index, { key: "Escape" })
+    fireEvent.click(await screen.findByRole("button", { name: "放弃填写" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    const reopened = await openResource()
+    expect(within(reopened).getByLabelText("已就绪向量索引")).toHaveValue("")
+    expect(f.calls).toHaveLength(0)
+  })
+
   it("代码库显示实际检出目录，同时区分尚未发布的改绑", async () => {
     const f = setup()
     Object.assign(f.state.resources[0], {
@@ -664,6 +687,9 @@ describe("知识资源管理", () => {
     })
     fireEvent.click(screen.getByRole("button", { name: "创建资源身份" }))
     expect(
+      await screen.findByRole("dialog", { name: "知识资源详情与草稿" })
+    ).toHaveAttribute("data-slot", "form-dialog")
+    expect(
       await screen.findByRole("group", { name: "数据来源（只读）" })
     ).toHaveTextContent("合成离线批次")
     expect(
@@ -711,6 +737,9 @@ describe("知识资源管理", () => {
     })
     fireEvent.click(screen.getByRole("button", { name: "保存新草稿" }))
     expect(await screen.findByRole("alert")).toHaveTextContent("本地输入已保留")
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }))
+    fireEvent.click(await screen.findByRole("button", { name: "继续填写" }))
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
     expect(screen.getByLabelText("已就绪向量索引")).toHaveValue("index2")
     expect(f.calls).toHaveLength(1)
     expect(document.body).not.toHaveTextContent("synthetic-private")
@@ -904,7 +933,8 @@ describe("知识资源管理", () => {
       verification: { status: "VERIFIED", config_hash: hash },
     })
     f.render()
-    await openResource()
+    const dialog = await openResource()
+    expect(dialog).toHaveAttribute("data-slot", "form-dialog")
     fireEvent.click(screen.getByRole("button", { name: "发布代码知识库" }))
     await screen.findByText(/已发布 v1 · 配置修订 2/)
     fireEvent.click(screen.getByRole("button", { name: "关闭" }))
@@ -1066,6 +1096,10 @@ describe("知识资源管理", () => {
     await waitFor(() => expect(f.calls).toHaveLength(1))
     expect(f.calls[0].body).toEqual({ expected_revision: 1, index_id: "index" })
     expect(f.calls[0].url).toBe(`${prefix}/resources/res/draft`)
+    await screen.findByText("2 / 启用")
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }))
+    expect(screen.queryByRole("alertdialog")).toBeNull()
+    expect(screen.queryByRole("dialog")).toBeNull()
   })
   it.each(["PENDING", "REVOKED", "OTHER_SOURCE", "AMBIGUOUS"])(
     "历史来源 %s 不影响新草稿，也不自动确认来源",
