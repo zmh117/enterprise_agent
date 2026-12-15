@@ -24,7 +24,7 @@ from app.shared.knowledge_limits import (
 from app.shared.knowledge_tool_contracts import KNOWLEDGE_TOOL_CONTRACTS
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
 from app.shared.principal_token_contract import MAX_PRINCIPAL_TOKEN_BYTES
-from app.shared.tool_contract import tool_schema_hash
+from app.shared.tool_contract import cli_input_schema, tool_schema_hash
 from app.python_runtime.file_mcp_bridge import call_tool_result, safe_meta
 from app.shared.knowledge_tool_errors import error_payload, input_issues
 
@@ -322,7 +322,9 @@ class KnowledgeMcpBridge:
                     {
                         "name": name,
                         "description": KNOWLEDGE_TOOL_CONTRACTS[name].description,
-                        "inputSchema": KNOWLEDGE_TOOL_CONTRACTS[name].input_schema,
+                        "inputSchema": cli_input_schema(
+                            name, KNOWLEDGE_TOOL_CONTRACTS[name].input_schema
+                        ),
                     }
                 )
                 for name in sorted(self.frozen)

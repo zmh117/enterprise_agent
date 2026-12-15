@@ -22,6 +22,7 @@ from app.bootstrap import build_worker_container
 from app.modules.mcp_audit import McpAuditHandle
 from app.shared.config import load_settings
 from app.shared.exceptions import AppError
+from app.shared.tool_contract import cli_input_schema
 from services.dingtalk_mcp_server.contracts import SERVER_CODE, SERVER_VERSION
 from services.dingtalk_mcp_server.errors import DingTalkMcpError
 from services.dingtalk_mcp_server.tools.registry import DingTalkToolRegistry
@@ -113,7 +114,7 @@ def create_server(registry: DingTalkToolRegistry) -> Server:
                 types.Tool(
                     name=tool.tool_identifier,
                     description=tool.description,
-                    input_schema=tool.input_schema,
+                    input_schema=cli_input_schema(tool.tool_identifier, tool.input_schema),
                     output_schema=tool.output_schema,
                     annotations=types.ToolAnnotations(
                         read_only_hint=tool.read_only,

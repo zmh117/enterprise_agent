@@ -9,7 +9,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
+import pytest
+from jsonschema import Draft202012Validator
 from claude_agent_sdk import (
     ClaudeAgentOptions,
     PermissionResultAllow,
@@ -20,10 +23,20 @@ from claude_agent_sdk import (
 )
 from mcp import types
 from mcp.server import Server
+from starlette.requests import Request
 
+from app.modules.mcp_audit import McpAuditHandle
 from app.python_runtime.claude_client import streaming_user_prompt
 from app.python_runtime.job_sandbox import JobSandboxManager
 from app.modules.file_workspace.contracts import FILE_TOOL_MANIFEST
+from app.shared.dingtalk_tool_contracts import DINGTALK_TOOL_CONTRACTS
+from app.shared.knowledge_tool_contracts import KNOWLEDGE_TOOL_CONTRACTS
+from app.shared.tool_contract import cli_input_schema, tool_schema_hash
+from backend.tests.test_knowledge_runtime_dispatch import Remote, bridge
+from services.dingtalk_mcp_server import app as dingtalk
+from services.dingtalk_mcp_server.tools.mutation_tool import DingTalkMutationToolService
+from services.dingtalk_mcp_server.tools.read_tool import DingTalkToolResult
+from services.dingtalk_mcp_server.tools.registry import DingTalkToolRegistry
 
 
 MCP_CALL_ID = "mcp_contract_probe"
@@ -33,6 +46,61 @@ PLATFORM_META = {
     "enterprise-agent/mcp-call-id": MCP_CALL_ID,
     "enterprise-agent/agent-tool-call-id": AGENT_TOOL_CALL_ID,
 }
+
+
+@pytest.mark.parametrize(
+    "name, cases",
+    [
+        (
+            "knowledge_list_bases",
+            [
+                ({}, True),
+                ({"source_kind": "code", "environment": "demo"}, True),
+                ({"source_kind": "code"}, False),
+                ({"source_kind": "ones", "environment": "demo"}, False),
+                ({"environment": "demo"}, False),
+            ],
+        ),
+        (
+            "knowledge_search",
+            [
+                ({"query": "测试", "knowledge_base_id": "kb"}, True),
+                ({"query": "测试", "resource_code": "demo"}, True),
+                ({"query": "测试", "knowledge_base_id": "kb", "resource_code": "demo"}, False),
+                ({"query": "测试"}, False),
+                ({"resource_code": "demo"}, False),
+            ],
+        ),
+        (
+            "dingtalk_update_calendar_event",
+            [
+                ({"event_id": "demo", "title": "测试"}, True),
+                ({"event_id": "demo", "all_day": False, "location": ""}, True),
+                ({"event_id": "demo"}, False),
+                ({"event_id": "demo", "other": "x"}, False),
+                ({"all_day": False, "location": ""}, False),
+            ],
+        ),
+    ],
+)
+def test_cli_input_schema_preserves_tool_contract(name, cases):
+    original = {**KNOWLEDGE_TOOL_CONTRACTS, **DINGTALK_TOOL_CONTRACTS}[name].input_schema
+    frozen_hash = tool_schema_hash(original)
+    visible = cli_input_schema(name, original)
+    assert tool_schema_hash(original) == frozen_hash
+    assert not {"oneOf", "anyOf", "allOf"} & visible.keys()
+    assert visible["properties"] == original["properties"]
+    if name == "dingtalk_update_calendar_event":
+        assert original["required"] == ["event_id"]
+        assert original["additionalProperties"] is False
+        assert original["anyOf"] == [
+            {"required": [key]} for key in original["properties"] if key != "event_id"
+        ]
+    for schema in (original, visible):
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        for arguments, valid in cases:
+            assert validator.is_valid(arguments) is valid, arguments
 
 
 class _QuietHandler(BaseHTTPRequestHandler):
@@ -353,6 +421,99 @@ def test_python_claude_agent_sdk_preserves_remote_mcp_result_meta() -> None:
 
     assert len(user_messages) == 1
     _assert_fidelity(user_messages[0].tool_use_result, _ModelHandler.requests)
+
+
+_CLI_CALLS = {
+    "mcp__knowledge_mcp__knowledge_list_bases": {"source_kind": "code", "environment": "demo"},
+    "mcp__knowledge_mcp__knowledge_search": {"resource_code": "demo", "query": "测试"},
+    "mcp__dingtalk_mcp__dingtalk_update_calendar_event": {"event_id": "demo", "title": "测试"},
+}
+
+
+@pytest.mark.parametrize("selected", _CLI_CALLS)
+def test_cli_registers_and_routes_knowledge_and_calendar_tools(selected, tmp_path, monkeypatch):
+    class Model(_ModelHandler):
+        requests = []
+        tool_name = selected
+
+        @classmethod
+        def _tool_events(cls, request):
+            events = super()._tool_events(request)
+            events[2][1]["delta"]["partial_json"] = json.dumps(_CLI_CALLS[selected])
+            return events
+
+    # 使用实际工具清单及路由，只模拟请求身份、远端知识库和日程处理器。
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"authorization", b"Bearer synthetic"), (b"x-invocation-id", b"probe")],
+        }
+    )
+    monkeypatch.setattr(dingtalk, "_request", lambda _: request)
+    calendar = DingTalkMutationToolService(
+        DINGTALK_TOOL_CONTRACTS["dingtalk_update_calendar_event"], Mock(), Mock(), Mock(), Mock()
+    )
+    intent = DingTalkToolResult(
+        {"status": "confirmation_required"}, McpAuditHandle("probe", "tool", "audit", Mock())
+    )
+    invoke = Mock(return_value=intent)
+    monkeypatch.setattr(calendar, "invoke", invoke)
+    registry = DingTalkToolRegistry(authenticate=Mock(), tools=(calendar,), audit=Mock())
+    remote = Remote()
+    initialized = set()
+
+    async def collect(model_url):
+        knowledge = bridge(remote, timeout=30)
+        try:
+            await knowledge.connect()
+            options = ClaudeAgentOptions(
+                model="contract-model",
+                max_turns=2,
+                tools=[],
+                allowed_tools=[],
+                can_use_tool=can_use_tool,
+                mcp_servers={
+                    "knowledge_mcp": knowledge.server,
+                    "dingtalk_mcp": {
+                        "type": "sdk",
+                        "name": "dingtalk-probe",
+                        "instance": dingtalk.create_server(registry),
+                    },
+                },
+                strict_mcp_config=True,
+                setting_sources=[],
+                skills=[],
+                cwd=tmp_path,
+                env={
+                    "ANTHROPIC_BASE_URL": model_url,
+                    "ANTHROPIC_API_KEY": "contract-test-key",
+                    "CLAUDE_CONFIG_DIR": str(tmp_path),
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                },
+            )
+            async for message in query(
+                prompt=streaming_user_prompt("测试工具路由"), options=options
+            ):
+                if isinstance(message, SystemMessage) and message.subtype == "init":
+                    initialized.update(message.data["tools"])
+        finally:
+            await knowledge.close()
+
+    async def can_use_tool(name, arguments, _context):
+        assert name == selected and arguments == _CLI_CALLS[selected]
+        return PermissionResultAllow(updated_input=arguments)
+
+    with _LocalHttpServer(Model) as model:
+        asyncio.run(collect(model.url))
+    assert _CLI_CALLS.keys() <= initialized
+    assert _CLI_CALLS.keys() <= {tool["name"] for tool in Model.requests[0]["tools"]}
+    if selected.startswith("mcp__knowledge_mcp__"):
+        assert [item["name"] for item in remote.calls] == [selected.split("__")[-1]]
+        invoke.assert_not_called()
+    else:
+        assert not remote.calls
+        invoke.assert_called_once()
+        assert invoke.call_args.kwargs["arguments"] == _CLI_CALLS[selected]
 
 
 def test_python_claude_cli_executes_permission_checked_builtin_write(

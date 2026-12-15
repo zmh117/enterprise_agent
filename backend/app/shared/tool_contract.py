@@ -47,3 +47,22 @@ def normalize_input_schema(value: object) -> dict[str, Any]:
 
 def tool_schema_hash(value: object) -> str:
     return canonical_json_sha256(normalize_input_schema(value))
+
+
+def cli_input_schema(name: str, schema: dict[str, Any]) -> dict[str, Any]:
+    """CLI 会跳过顶层组合条件。仅改写工具清单，冻结哈希和调用校验仍使用原合同。"""
+    if name == "knowledge_list_bases":
+        result = schema.copy()
+        (condition,) = result.pop("allOf")
+        return {**result, **condition}
+    if name == "knowledge_search":
+        result = schema.copy()
+        first, second = result.pop("oneOf")
+        return {**result, "if": first, "then": {"not": second}, "else": second}
+    if name == "dingtalk_update_calendar_event":
+        # 只有 event_id 必填，其余每个允许的字段都是可更新项。
+        result = schema.copy()
+        del result["anyOf"]
+        result["minProperties"] = 2
+        return result
+    return schema
