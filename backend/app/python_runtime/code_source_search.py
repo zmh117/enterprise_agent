@@ -15,7 +15,7 @@ from typing import Any
 
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
 from app.python_runtime.code_checkout_reader import CodeCheckoutReader
-from app.python_runtime.job_sandbox import JobSandbox
+from app.python_runtime.job_sandbox import JobSandbox, JobSandboxError
 
 MAX_SEARCH_BYTES = 32 * 1024 * 1024  # retained matches, not total candidate input
 BATCH_FILES = 32
@@ -53,15 +53,59 @@ class SourceSearchBatch:
         self.last_path = ""
         self._sequence = 0
 
-    def _filter(self, pending: list[str], deadline: float) -> None:
-        if not pending:
+    def _literals(self) -> tuple[bytes, ...]:
+        # Exact, case-sensitive alternatives only. Anything ambiguous stays with rg.
+        pattern = self.options["pattern"]
+        if self.options.get("-i") or not re.fullmatch(r"[\w /:-]+(?:\|[\w /:-]+){0,7}", pattern):
+            return ()
+        return tuple(part.encode("utf-8") for part in pattern.split("|"))
+
+    def _stage(self, candidates: list[tuple[str, bytes]]) -> list[str]:
+        literals = self._literals()
+        files = []
+        for name, raw in candidates:
+            if len(raw) > self.sandbox.limits.max_file_bytes:
+                raise JobSandboxError("sandbox_file_limit_exceeded", "Source exceeds file limit")
+            if literals and not any(term in raw for term in literals):
+                continue
+            relative = f"{self.relative}/{self._sequence:06d}.md"
+            self._sequence += 1
+            files.append((relative, name, raw))
+        if not files:
+            return []
+        slots = self.sandbox.reserve_runtime_batch(
+            [(relative, max(1, len(raw))) for relative, _, raw in files]
+        )
+        try:
+            for (relative, name, raw), slot in zip(files, slots, strict=True):
+                self.check()
+                (self.sandbox.path / slot.staging_relative_path).write_bytes(raw)
+                self.sandbox.publish_runtime_artifact(
+                    slot,
+                    expected_size_bytes=len(raw),
+                    expected_sha256=sha256(raw).hexdigest(),
+                    request_digest=self.relative,
+                    public_payload={},
+                )
+                self.paths[relative] = str(self.reader.root / name)
+        finally:
+            for slot in slots:
+                self.sandbox.release_runtime_artifact(slot)
+        return [relative for relative, _, _ in files]
+
+    def _filter(self, candidates: list[tuple[str, bytes]], deadline: float) -> None:
+        if not candidates or self.stopped_reason == "time_budget":
             return
         self.check()
+        self.batches += 1
+        pending = self._stage(candidates)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             self.stopped_reason = "time_budget"
             for relative in pending:
                 self._discard(relative)
+            return
+        if not pending:
             return
         executable = shutil.which("rg")
         if executable is None:
@@ -97,7 +141,6 @@ class SourceSearchBatch:
             return
         except OSError:
             raise CodeKnowledgeError("CODE_SOURCE_SEARCH_UNAVAILABLE") from None
-        self.batches += 1
         if result.returncode not in (0, 1):
             # No raw stderr: it can contain the user's pattern.
             raise CodeKnowledgeError("CODE_SOURCE_SEARCH_INVALID", "regex")
@@ -130,7 +173,17 @@ class SourceSearchBatch:
         deadline = time.monotonic() + MAX_SEARCH_SECONDS
         self._retained: set[str] = set()
         self.directory.mkdir(parents=True, mode=0o700)
-        pending: list[str] = []
+        with self.reader.search_session() as load:
+            self._scan(path, deadline, load)
+        self.check()
+        return {
+            k: v
+            for k, v in self.options.items()
+            if k not in {"glob", "path", "type_globs", "corrections"}
+        } | {"path": str(self.directory), "glob": "*.md"}
+
+    def _scan(self, path: str, deadline: float, load: Callable[[str], bytes]) -> None:
+        pending: list[tuple[str, bytes]] = []
         pending_bytes = 0
         for candidate in self.reader.search_candidates(
             path, self.options["glob"], type_patterns=self.options["type_globs"]
@@ -145,13 +198,12 @@ class SourceSearchBatch:
             if candidate is None:
                 continue
             try:
-                data = self.reader.verified_text(candidate)
+                raw = load(candidate)
             except CodeKnowledgeError as exc:
                 if exc.code not in SKIPPABLE:
                     raise
                 self.skipped += 1
                 continue
-            raw = data["text"].encode("utf-8")
             if self.scan_bytes + len(raw) > MAX_SCAN_BYTES:
                 self.stopped_reason = "byte_budget"
                 break
@@ -164,35 +216,9 @@ class SourceSearchBatch:
             self.scanned += 1
             self.scan_bytes += len(raw)
             self.last_path = candidate
-            relative = f"{self.relative}/{self._sequence:06d}.md"
-            self._sequence += 1
-            reservation = self.sandbox.reserve_runtime_artifact(
-                relative_path=relative, maximum_size_bytes=max(1, len(raw))
-            )
-            try:
-                (self.sandbox.path / reservation.staging_relative_path).write_bytes(raw)
-                self.sandbox.publish_runtime_artifact(
-                    reservation,
-                    expected_size_bytes=len(raw),
-                    expected_sha256=sha256(raw).hexdigest(),
-                    request_digest=self.relative,
-                    public_payload={},
-                )
-                self.paths[relative] = str(self.reader.root / candidate)
-                pending.append(relative)
-                pending_bytes += len(raw)
-            finally:
-                self.sandbox.release_runtime_artifact(reservation)
+            pending.append((candidate, raw))
+            pending_bytes += len(raw)
         self._filter(pending, deadline)
-        self.check()
-        return {
-            k: v
-            for k, v in self.options.items()
-            if k not in {"glob", "path", "type_globs", "corrections"}
-        } | {
-            "path": str(self.directory),
-            "glob": "*.md",
-        }
 
     def close(self) -> None:
         for relative in list(self.paths):

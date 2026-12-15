@@ -8,7 +8,21 @@ from typing import Any
 from uuid import uuid4
 
 STAGES = frozenset(
-    {"access_check", "resource", "embedding", "vector_search", "rerank", "readability", "response"}
+    {
+        "access_check",
+        "resource",
+        "embedding",
+        "vector_search",
+        "rerank",
+        "readability",
+        "response",
+        "resource_recheck",
+        "code_history",
+        "embedding_check",
+        "vector_check",
+        "rerank_check",
+        "code_selection",
+    }
 )
 _CURRENT: ContextVar["RetrievalTiming | None"] = ContextVar("knowledge_timing", default=None)
 

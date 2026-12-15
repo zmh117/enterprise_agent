@@ -21,6 +21,7 @@ from services.knowledge_mcp_server.errors import failure, safe_failure
 from services.knowledge_mcp_server.execution import CallControl
 from services.knowledge_mcp_server.storage_credentials import storage_principal
 from services.knowledge_mcp_server.principal import InflightPrincipal
+from app.modules.knowledge.infrastructure.content_access import content_scope
 from app.modules.knowledge.infrastructure.readability_client import KnowledgeReadabilityClient
 
 MAX_RESPONSE_BYTES = 512 * 1024
@@ -113,6 +114,7 @@ class KnowledgeMcpTools:
                 self.auth.budget(context.job_id, control).activate(),
                 principal,
                 storage_principal(principal.current),
+                content_scope(),
             ):
                 contract = KNOWLEDGE_TOOL_CONTRACTS[name]
                 if not Draft202012Validator(contract.input_schema).is_valid(arguments):
@@ -141,7 +143,8 @@ class KnowledgeMcpTools:
                 if len(encoded) > MAX_RESPONSE_BYTES:
                     raise failure("knowledge_mcp_result_invalid")
                 control.check()
-                self.auth.resolve(principal.current, name, headers)
+                with stage("access_check"):
+                    self.auth.resolve(principal.current, name, headers)
             summary = self._summary(name, result, receipt)
             control.check()
             self.audit.complete(

@@ -11,6 +11,7 @@ from typing import Any
 from cryptography.fernet import Fernet, InvalidToken
 
 from app.modules.audit.application.audit_service import AuditService
+from app.modules.knowledge.application.retrieval_timing import stage
 from app.modules.knowledge.domain.governance import (
     KnowledgeGovernanceError,
     UNAVAILABLE_RESOURCE_CODES,
@@ -143,16 +144,19 @@ class KnowledgeDirectory:
             environment = environment_code(arguments.get("environment"))
             if self.history is None:
                 raise CodeKnowledgeError("CODE_SOURCE_UNAVAILABLE")
-            self.history.code_history(
-                token=token, request={"action": "directory_context", "environment": environment}
-            )
+            with stage("code_history"):
+                self.history.code_history(
+                    token=token, request={"action": "directory_context", "environment": environment}
+                )
         cursor = arguments.get("cursor")
         if "cursor" in arguments and (
             not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_CURSOR_CHARS
         ):
             raise KnowledgeGovernanceError("knowledge_cursor_invalid")
-        access = self.access.authenticate(token, "knowledge_list_bases")
-        items, state = self._catalog(access)
+        with stage("access_check"):
+            access = self.access.authenticate(token, "knowledge_list_bases")
+        with stage("resource"):
+            items, state = self._catalog(access)
         items = [
             item
             for item in items
@@ -180,9 +184,11 @@ class KnowledgeDirectory:
                 self._clock(),
             ).decode("ascii")
         # 包括页外新增/停用的资源，避免以第一页的允许状态代替后续页面授权。
-        current = self.access.authenticate(token, "knowledge_list_bases")
-        if current != access or self._catalog(current)[1] != state:
-            raise KnowledgeGovernanceError("knowledge_cursor_stale")
+        with stage("access_check"):
+            current = self.access.authenticate(token, "knowledge_list_bases")
+        with stage("resource_recheck"):
+            if current != access or self._catalog(current)[1] != state:
+                raise KnowledgeGovernanceError("knowledge_cursor_stale")
         self.audit.record(
             "knowledge.directory.listed",
             status="success",

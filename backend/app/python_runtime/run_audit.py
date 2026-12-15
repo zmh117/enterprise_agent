@@ -11,6 +11,7 @@ from typing import Any
 from app.modules.agent.domain.runtime import AgentExecutionContext
 from app.shared.sdk_failure_metadata import safe_sdk_failure_metadata
 from app.python_runtime.sdk_event_normalizer import (
+    ResponseUsage,
     content_blocks,
     sdk_block_type,
     sdk_message_type,
@@ -38,6 +39,7 @@ class RunAuditRecorder:
         self.raw_api_dir = raw_api_dir
         self._code_analysis = bool(context.retrieved_context.get("code_source"))
         self._seen_model_messages: set[str] = set()
+        self.response_usage = ResponseUsage()
         self._tool_call_index: dict[str, int] = {}
         self._raw_api_files: set[str] = set()
         self._raw_api_lock = RLock()
@@ -114,6 +116,24 @@ class RunAuditRecorder:
             item = self.audit["tool_executions"][index]
             item["status"] = str(event["status"])
             item["observed_at"] = _now_iso()
+            if item["status"] == "STARTED":
+                item.setdefault("started_at", item["observed_at"])
+            metrics = event.get("source_metrics")
+            if isinstance(metrics, dict):
+                item["source_metrics"] = {
+                    key: metrics[key]
+                    for key in (
+                        "duration_ms",
+                        "prepare_ms",
+                        "lock_wait_ms",
+                        "scanned_files",
+                        "scan_bytes",
+                        "batches",
+                        "retained_files",
+                        "skipped_files",
+                    )
+                    if type(metrics.get(key)) is int and metrics[key] >= 0
+                }
             if event.get("error_code"):
                 item["error_code"] = str(event["error_code"])
 
@@ -142,6 +162,11 @@ class RunAuditRecorder:
             )
             if metadata:
                 self.audit["error"]["sdk_result"] = metadata
+        for request in self.audit["model_requests"]:
+            for key, count in self.response_usage.get(request["message_id"]).items():
+                if count is not None:
+                    request["usage"][key] = count
+            request["request_context_tokens"] = _request_context_tokens(request["usage"])
         _finalize_summary(self.audit)
         return self.audit
 
@@ -180,7 +205,7 @@ class RunAuditRecorder:
                 if value is not None:
                     self.audit["usage"][key] = _jsonable(value)
             return
-        if message_type != "assistant" or not isinstance(usage, dict) or not usage:
+        if message_type != "assistant":
             return
         if sdk_value(message, "parent_tool_use_id"):
             return
@@ -190,6 +215,11 @@ class RunAuditRecorder:
             or sdk_value(message, "uuid")
             or f"assistant:{len(self.audit['model_requests']) + 1}"
         )
+        if not isinstance(usage, dict) or not usage:
+            if not any(v is not None for v in self.response_usage.get(message_id).values()):
+                return
+            usage = {}
+        self.response_usage.merge(message_id, usage)
         if message_id in self._seen_model_messages:
             return
         self._seen_model_messages.add(message_id)

@@ -8,7 +8,7 @@ from typing import Literal, NotRequired, TypedDict
 from jsonschema import Draft202012Validator
 
 PROTOCOL_VERSION = "1.5"
-CONTRACT_SCHEMA_SHA256 = "e21210b88b32a54ca5a23c0eb118757f8eab05a3bb32edbdb767eade4027c2c5"
+CONTRACT_SCHEMA_SHA256 = "2b1339222b3b34a84eb5c8c30a8ad57f8a1403ea3faeaaec5f8de491cf3c6e07"
 CONTRACT_SCHEMA_PATH = (
     Path(__file__).resolve().parents[5]
     / "contracts"

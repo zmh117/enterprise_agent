@@ -6,6 +6,7 @@ import math
 from typing import Any, Protocol
 
 from app.modules.knowledge.application.ports import EmbeddingPort, QdrantPort, RerankPort
+from app.modules.knowledge.application.retrieval_timing import stage
 from app.modules.knowledge.domain.code_configuration import CODE_CHUNK_PROFILE
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
 from app.modules.knowledge.domain.models import KnowledgeJobAccess, PinnedKnowledgeResource
@@ -71,6 +72,25 @@ class CodeAnswerReranker(RerankPort, Protocol):
     def check(self) -> None: ...
 
 
+def _check_dependencies(
+    embedding: EmbeddingPort,
+    qdrant: CodeAnswerQdrant,
+    reranker: CodeAnswerReranker,
+    index: dict[str, Any],
+    check: Callable[[], None],
+) -> None:
+    # A dependency outage must not look like a successful miss, including an empty KB.
+    with stage("embedding_check"):
+        embedding.check()
+    check()
+    with stage("vector_check"):
+        qdrant.check(index)
+    check()
+    with stage("rerank_check"):
+        reranker.check()
+    check()
+
+
 def search_code_answers(
     *,
     store: CodeAnswerContent,
@@ -90,15 +110,16 @@ def search_code_answers(
     if index["chunk_profile_hash"] != CODE_CHUNK_PROFILE.fingerprint:
         raise CodeKnowledgeError("CODE_INDEX_CONFIGURATION_CHANGED")
     check()
-    selected = store.select_version(
-        base_id=index["knowledge_base_id"],
-        environment_id=environment_id,
-        source_id=index["source_id"],
-        index_id=index["id"],
-        revision=revision,
-        mode=mode,
-        allowed_paths=allowed_paths,
-    )
+    with stage("code_selection"):
+        selected = store.select_version(
+            base_id=index["knowledge_base_id"],
+            environment_id=environment_id,
+            source_id=index["source_id"],
+            index_id=index["id"],
+            revision=revision,
+            mode=mode,
+            allowed_paths=allowed_paths,
+        )
     result: dict[str, Any] = {
         "source_kind": "code",
         "knowledge_base_id": index["knowledge_base_id"],
@@ -116,25 +137,21 @@ def search_code_answers(
         "partial": False,
         "partial_reason": None,
     }
-    # A dependency outage must not look like a successful miss, including an empty KB.
-    embedding.check()
-    check()
-    qdrant.check(index)
-    check()
-    reranker.check()
-    check()
+    _check_dependencies(embedding, qdrant, reranker, index, check)
     if selected["matched_revision"] is None:
         return result
-    vector = embedding.call([query], encode=True)["vectors"][0]
+    with stage("embedding"):
+        vector = embedding.call([query], encode=True)["vectors"][0]
     check()
-    points = qdrant.code_answer_search(
-        index,
-        selected["matched_revision"],
-        selected["document_ids"],
-        selected["generation_keys"],
-        vector,
-        100,
-    )
+    with stage("vector_search"):
+        points = qdrant.code_answer_search(
+            index,
+            selected["matched_revision"],
+            selected["document_ids"],
+            selected["generation_keys"],
+            vector,
+            100,
+        )
     check()
     documents: dict[str, dict[str, Any]] = {}
     seen = set()
@@ -183,7 +200,8 @@ def search_code_answers(
     check()
     candidates = list(documents.values())
     if candidates:
-        ranked = reranker.rank(query, [item.pop("_ranking_blocks") for item in candidates])
+        with stage("rerank"):
+            ranked = reranker.rank(query, [item.pop("_ranking_blocks") for item in candidates])
         check()
         ordered = sorted(
             range(len(candidates)),
@@ -203,15 +221,16 @@ def search_code_answers(
                 raise CodeKnowledgeError("CODE_SEARCH_RESULT_LIMIT")
     # Recheck visibility after external I/O before returning any accepted evidence.
     for item in result["documents"]:
-        store.get(
-            base_id=index["knowledge_base_id"],
-            environment_id=environment_id,
-            source_id=index["source_id"],
-            index_id=index["id"],
-            document_id=item["document_id"],
-            revision_id=item["revision_id"],
-            allowed_paths=allowed_paths,
-        )
+        with stage("readability"):
+            store.get(
+                base_id=index["knowledge_base_id"],
+                environment_id=environment_id,
+                source_id=index["source_id"],
+                index_id=index["id"],
+                document_id=item["document_id"],
+                revision_id=item["revision_id"],
+                allowed_paths=allowed_paths,
+            )
     check()
     result["partial_reason"] = "bounded_search" if result["partial"] else None
     return result

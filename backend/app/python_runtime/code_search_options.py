@@ -87,7 +87,7 @@ def search_options(arguments: dict[str, Any]) -> dict[str, Any]:
             raise invalid(key)
     result = {k: v for k, v in arguments.items() if k in {"path", "pattern", "-i"}}
     for key, default, maximum in (
-        ("head_limit", 100, 200),
+        ("head_limit", 40, 200),
         ("-A", 0, 5),
         ("-B", 0, 5),
         ("-C", 0, 5),
@@ -107,7 +107,7 @@ def search_options(arguments: dict[str, Any]) -> dict[str, Any]:
         corrections.append("type filter applied together with glob")
     return result | {
         "glob": globs,
-        "type_globs": TYPE_GLOBS.get(kind, ("*",)),
+        "type_globs": TYPE_GLOBS[kind] if kind is not None else ("*",),
         "output_mode": mode,
         "-n": True,
         "corrections": corrections,

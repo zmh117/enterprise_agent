@@ -93,7 +93,9 @@ def normalize_tool_events(
         for tool in server.get("tools") or []
     }
     normalized: list[dict[str, Any]] = []
-    for event in events[:128]:
+    # The invocation enforces its protocol-wide bound. A prefix slice here can
+    # separate a STARTED event from its terminal event on long investigations.
+    for event in events:
         full_tool_name = str(event.get("tool_name") or "unknown_tool")
         published_tool = published.get(full_tool_name)
         derived_tool = _authorized_runtime_derived_tool(full_tool_name, request)

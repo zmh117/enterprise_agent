@@ -7,6 +7,7 @@ from app.modules.knowledge.application.ports import PrincipalAccess, CodeHistory
 from app.modules.knowledge.application.principal import PrincipalToken
 from app.modules.knowledge.application.resource_service import KnowledgeResourceReader
 from app.modules.knowledge.application.retrieval_budget import knowledge_entry
+from app.modules.knowledge.application.retrieval_timing import stage
 from app.modules.knowledge.domain.code_environment import selected_environment
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError, validate
 from app.modules.knowledge.domain.governance import KnowledgeGovernanceError
@@ -30,42 +31,48 @@ class CodeKnowledgeQuery:
         if tool not in CODE_TOOL_SCHEMAS:
             raise CodeKnowledgeError("CODE_QUERY_TOOL_INVALID")
         validate(arguments, CODE_TOOL_SCHEMAS[tool][0])
-        access = self.access.authenticate(token, tool)
+        with stage("access_check"):
+            access = self.access.authenticate(token, tool)
         base = arguments["knowledge_base_id"]
         if base not in access.knowledge_base_ids:
             raise KnowledgeGovernanceError("knowledge_job_denied")
         budget = self.access.budget(access.job_id)
         with budget.activate():
-            pin = self.resources.resolve(base)
-            environment = selected_environment(
-                arguments["environment"], self.resources.store.code_environments(pin.revision_id)
-            )
-
-            def check() -> None:
-                budget.check()
-                if self.access.authenticate(token, tool) != access:
-                    raise KnowledgeGovernanceError("knowledge_authorization_changed")
-                self.resources.recheck(pin)
-                current = selected_environment(
+            with stage("resource"):
+                pin = self.resources.resolve(base)
+                environment = selected_environment(
                     arguments["environment"],
                     self.resources.store.code_environments(pin.revision_id),
                 )
-                if current["id"] != environment["id"]:
-                    raise CodeKnowledgeError("CODE_ENVIRONMENT_MISMATCH")
+
+            def check() -> None:
+                budget.check()
+                with stage("access_check"):
+                    if self.access.authenticate(token, tool) != access:
+                        raise KnowledgeGovernanceError("knowledge_authorization_changed")
+                with stage("resource_recheck"):
+                    self.resources.recheck(pin)
+                    current = selected_environment(
+                        arguments["environment"],
+                        self.resources.store.code_environments(pin.revision_id),
+                    )
+                    if current["id"] != environment["id"]:
+                        raise CodeKnowledgeError("CODE_ENVIRONMENT_MISMATCH")
 
             check()
             if tool != "knowledge_get_code_answer":
                 if self.history is None:
                     raise CodeKnowledgeError("CODE_SOURCE_UNAVAILABLE")
-                result = self.history.code_history(
-                    token=token,
-                    request={
-                        "action": "tool",
-                        "tool": tool,
-                        "resource_revision_id": pin.revision_id,
-                        "arguments": arguments,
-                    },
-                )
+                with stage("code_history"):
+                    result = self.history.code_history(
+                        token=token,
+                        request={
+                            "action": "tool",
+                            "tool": tool,
+                            "resource_revision_id": pin.revision_id,
+                            "arguments": arguments,
+                        },
+                    )
             else:
                 if self.receipts is None:
                     raise CodeKnowledgeError("CODE_SUCCESSFUL_SEARCH_REQUIRED")

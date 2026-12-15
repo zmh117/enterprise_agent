@@ -195,6 +195,13 @@ def test_initialize_list_call_and_safe_audit(mcp_fixture, caplog, mode):
         )
     directory = rpc(f, params={"name": "knowledge_list_bases", "arguments": {}})
     assert not directory.json()["result"]["isError"]
+    directory_id = directory.json()["result"]["_meta"]["enterprise-agent/mcp-call-id"]
+    directory_row = f["runtime"].database.execute_one(
+        "select business_response_json from mcp_operation_audit where mcp_call_id=?",
+        (directory_id,),
+    )
+    stages = json.loads(directory_row["business_response_json"])["retrieval_timing"]["stage_ms"]
+    assert {"access_check", "resource", "resource_recheck"} <= stages.keys()
     response = rpc(f)
     assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
     assert "X-Knowledge-Principal-Continuation" not in response.headers

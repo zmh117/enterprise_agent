@@ -1,6 +1,8 @@
 """Original-Job readonly checkout guard and bounded, host-observed file evidence."""
 
 import asyncio
+import time
+from collections import deque
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
@@ -44,6 +46,10 @@ class CodeSourceMount:
         self.sandbox: JobSandbox | None = None
         self.search_lock = asyncio.Lock()
         self.searches: dict[str, SourceSearchBatch] = {}
+        self._started: dict[str, float] = {}
+        self._metrics: dict[str, dict[str, int]] = {}
+        self.evidence: deque[str] = deque(maxlen=8)
+        self.resume_pending = False
 
     def start_monitor(self) -> None:
         def heartbeat() -> None:
@@ -72,6 +78,10 @@ class CodeSourceMount:
 
     def apply_denials(self, events: list[dict[str, Any]]) -> None:
         for event in events:
+            if event.get("status") != "STARTED":
+                metrics = self._metrics.pop(event["tool_call_id"], None)
+                if metrics and "duration_ms" in metrics:
+                    event.update(duration_ms=metrics["duration_ms"], source_metrics=metrics)
             if event.get("status") in {"FAILED", "DENIED"}:
                 denial = self.tool_denials.pop(event["tool_call_id"], None)
                 if denial:
@@ -103,7 +113,38 @@ class CodeSourceMount:
             raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
         return observed
 
-    def authorize(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:  # noqa: C901
+    async def investigation_hint(self, name: str, args: dict[str, Any]) -> tuple[str, bool]:
+        grant = self.grant
+        if not grant or self.closing or self.answers.unavailable:
+            return "", False
+        analysis = self.answers.analyses.get(grant["analysis_id"])
+        duplicate = (
+            name.endswith("__knowledge_svn_update")
+            and analysis is not None
+            and all(args.get(key) == analysis[key] for key in ("knowledge_base_id", "environment"))
+            and all(
+                key in grant and args.get(key) == grant[key]
+                for key in ("source_id", "checkout_id", "revision")
+            )
+        )
+        if not (duplicate or self.resume_pending):
+            return "", False
+        await asyncio.to_thread(self._recheck)
+        if self.closing or self.grant != grant or self.answers.unavailable:
+            raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
+        self.resume_pending = False
+        refs = ", ".join(self.evidence) or "none"
+        return (
+            f"Active analysis_id={grant['analysis_id']}, SVN r{grant['revision']}. "
+            f"Recent verified evidence IDs and ranges: {refs}. "
+            "Continue within granted source/ paths. Reuse work/notes/ if present. "
+            "Do not repeat svn_update. Verify missing facts only, then save this analysis.",
+            duplicate,
+        )
+
+    def authorize(  # noqa: C901
+        self, tool: str, arguments: dict[str, Any], *, observation: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
         """Synchronous sandbox adapter; PreToolUse also tracks the actual call id."""
         field = "path" if tool in {"Glob", "Grep"} else "file_path"
         if not self.owns_path(arguments.get(field)):
@@ -132,8 +173,10 @@ class CodeSourceMount:
         if tool == "Read":
             if set(arguments) - {"file_path", "offset", "limit"}:
                 raise CodeKnowledgeError("CODE_SOURCE_READ_INVALID")
-            start, limit = arguments.get("offset", 1), arguments.get("limit", 400)
-            self.reader.read(path, start, limit)
+            start, limit = arguments.get("offset", 1), arguments.get("limit", 120)
+            data = self.reader.read(path, start, limit)
+            if observation is not None:
+                observation.update(path=path, data=data)
             return {"file_path": str(self.root / path), "offset": start, "limit": limit}
         if tool == "Grep":
             return search_options(arguments) | {"path": path}
@@ -174,25 +217,16 @@ class CodeSourceMount:
             if self.closing or call_id in self.pending or len(self.pending) >= 4:
                 raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
             self.pending[call_id] = {"tool": name}
+            self._started[call_id] = time.monotonic()
+            self._metrics[call_id] = {}
         try:
-            authorized = await asyncio.to_thread(self.authorize, name, args)
+            observed: dict[str, Any] = {"tool": name}
+            authorized = await asyncio.to_thread(self.authorize, name, args, observation=observed)
             if authorized is None:
                 raise CodeKnowledgeError("CODE_SOURCE_PATH_DENIED")
-            observed: dict[str, Any] = {"tool": name, "arguments": authorized}
+            observed["arguments"] = authorized
             if name == "Grep":
                 authorized = await self._prepare_search(authorized, call_id)
-            if name == "Read":
-                assert self.reader is not None
-                path = str(Path(authorized["file_path"]).relative_to(self.root))
-                observed.update(
-                    path=path,
-                    data=await asyncio.to_thread(
-                        self.reader.read,
-                        path,
-                        authorized["offset"],
-                        authorized["limit"],
-                    ),
-                )
             async with self.condition:
                 self.pending[call_id] = observed
             return authorized
@@ -202,19 +236,36 @@ class CodeSourceMount:
 
     async def failed(self, call_id: str) -> None:
         batch = self.searches.pop(call_id, None)
-        if batch is not None:
-            try:
-                batch.close()
-            finally:
-                self.search_lock.release()
-        async with self.condition:
-            self.pending.pop(call_id, None)
-            self.condition.notify_all()
+        try:
+            if batch is not None:
+                self._metrics[call_id].update(
+                    scanned_files=batch.scanned,
+                    scan_bytes=batch.scan_bytes,
+                    batches=batch.batches,
+                    retained_files=len(batch.paths),
+                    skipped_files=batch.skipped,
+                )
+                try:
+                    batch.close()
+                finally:
+                    self.search_lock.release()
+        finally:
+            async with self.condition:
+                started = self._started.pop(call_id, None)
+                if started is not None:
+                    self._metrics[call_id]["duration_ms"] = round(
+                        (time.monotonic() - started) * 1000
+                    )
+                self.pending.pop(call_id, None)
+                self.condition.notify_all()
 
     async def _prepare_search(self, args: dict[str, Any], call_id: str) -> dict[str, Any]:
         if self.sandbox is None or self.reader is None:
             raise CodeKnowledgeError("CODE_SOURCE_SEARCH_UNAVAILABLE")
+        queued = time.monotonic()
         await self.search_lock.acquire()
+        acquired = time.monotonic()
+        self._metrics[call_id]["lock_wait_ms"] = round((acquired - queued) * 1000)
         cancelled = Event()
 
         def check_active() -> None:
@@ -234,6 +285,8 @@ class CodeSourceMount:
             except Exception:
                 pass
             raise
+        finally:
+            self._metrics[call_id]["prepare_ms"] = round((time.monotonic() - acquired) * 1000)
 
     async def after_native(self, call_id: str, response: Any) -> dict[str, Any]:
         observed = self.pending.get(call_id)
@@ -272,6 +325,9 @@ class CodeSourceMount:
                         "analysis_id": self.grant["analysis_id"],
                         "evidence": proof,
                     },
+                )
+                self.evidence.append(
+                    f"{recorded['evidence_id']} L{data['line_start']}-{data['line_end']}"
                 )
                 updated = deepcopy(response)
                 updated["file"].update(
@@ -351,8 +407,17 @@ class CodeSourceMount:
                 )
             ):
                 raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
-            self.reader = CodeCheckoutReader(self.volume_root, grant)
-            self.grant, self.closing = grant, False
+            if self.closing:
+                raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
+            if self.reader is None or grant != self.grant:
+                if self.pending:
+                    raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
+                self.reader = CodeCheckoutReader(self.volume_root, grant)
+                self.evidence.clear()
+                self.resume_pending = False
+            else:
+                self.reader.identity.check()
+            self.grant = grant
             # Tell the model the container-local root after host validation.
             value["source_access"] = {**access, "directory": str(self.reader.root)}
         if (
@@ -379,8 +444,11 @@ class CodeSourceMount:
                 },
             )
             value["evidence_id"] = proof["evidence_id"]
+            self.evidence.append(proof["evidence_id"])
         if name == "knowledge_save_code_answer" and value.get("saved"):
             self.saved_analysis_id = value["analysis_id"]
             self.grant = None
             self.reader = None
+            self.evidence.clear()
+            self.resume_pending = False
         return result

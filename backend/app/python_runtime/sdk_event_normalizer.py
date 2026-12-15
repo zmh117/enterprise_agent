@@ -19,6 +19,39 @@ from app.python_runtime.log_evidence_scanner import (
 )
 
 
+class ResponseUsage:
+    """Merge cumulative SDK counters by response identity, never sum streamed snapshots."""
+
+    def __init__(self) -> None:
+        self._current: str | None = None
+        self._values: dict[str, dict[str, int | None]] = {}
+
+    def merge(self, key: str, value: Any) -> dict[str, int | None]:
+        counters = self._values.setdefault(key, nullable_usage(None))
+        for name, count in nullable_usage(value).items():
+            if count is not None:
+                counters[name] = max(counters[name] or 0, count)
+        return counters
+
+    def stream(self, message: Any) -> None:
+        if sdk_value(message, "parent_tool_use_id"):
+            return
+        event = sdk_value(message, "event")
+        kind = sdk_value(event, "type")
+        if kind == "message_start":
+            body = sdk_value(event, "message")
+            self._current = identifier_or_none(sdk_value(body, "id"))
+            if self._current:
+                self.merge(self._current, sdk_value(body, "usage"))
+        elif kind == "message_delta" and self._current:
+            self.merge(self._current, sdk_value(event, "usage"))
+        elif kind == "message_stop":
+            self._current = None
+
+    def get(self, key: str) -> dict[str, int | None]:
+        return self._values.get(key, {})
+
+
 class SdkEventNormalizer:
     """Projects only bounded SDK metadata; never message content or raw payloads."""
 
@@ -29,9 +62,13 @@ class SdkEventNormalizer:
         self._request_started_wall: str | None = None
         self._observed_model_call_ids: set[str] = set()
         self._next_model_call_ordinal = 1
+        self.response_usage = ResponseUsage()
 
     def consume(self, message: Any) -> None:
         message_type = sdk_message_type(message)
+        if message_type in {"streamevent", "stream_event"}:
+            self.response_usage.stream(message)
+            return
         subtype = str(sdk_value(message, "subtype") or "")
         data = sdk_value(message, "data")
         source = data if isinstance(data, dict) else message
@@ -92,7 +129,9 @@ class SdkEventNormalizer:
             stable_message_id = identifier_or_none(
                 sdk_value(body, "id") or sdk_value(body, "message_id") or sdk_value(message, "uuid")
             )
+            usage = nullable_usage(sdk_value(body, "usage"))
             if stable_message_id is not None:
+                usage = self.response_usage.merge(stable_message_id, usage)
                 if stable_message_id in self._observed_model_call_ids:
                     self._request_started_at = None
                     self._request_started_wall = None
@@ -128,7 +167,7 @@ class SdkEventNormalizer:
                         "duration_source": (
                             "SDK_OBSERVED" if started is not None else "UNAVAILABLE"
                         ),
-                        "usage": nullable_usage(sdk_value(body, "usage")),
+                        "usage": usage,
                         "stop_reason": bounded_optional_text(sdk_value(body, "stop_reason"), 128),
                         "error_code": error_code,
                         "error_summary": ("模型响应失败" if error_code else None),

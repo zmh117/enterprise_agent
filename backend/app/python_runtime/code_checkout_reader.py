@@ -4,8 +4,9 @@ Runtime supports the installed SVN working-copy format 31. Unknown formats fail
 closed. Only bounded candidates and validated text reach invocation-local search.
 """
 
-from contextlib import contextmanager
-from collections.abc import Iterator
+from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterator
 from hashlib import sha1, sha256
 import os
 from pathlib import Path, PurePosixPath
@@ -22,6 +23,8 @@ from app.modules.knowledge.infrastructure.code_checkout_identity import Checkout
 from app.modules.knowledge.infrastructure.code_source import _read_beneath
 
 MAX_FILE = 15 * 1024 * 1024
+SEARCH_CACHE_BYTES = 32 * 1024 * 1024
+SEARCH_CACHE_ENTRIES = 4096
 
 
 def svn_properties(raw: bytes | None) -> dict[str, str]:  # noqa: C901
@@ -91,6 +94,9 @@ def svn_properties(raw: bytes | None) -> dict[str, str]:  # noqa: C901
 class CodeCheckoutReader:
     def __init__(self, root: Path, grant: dict[str, Any]) -> None:
         self.grant = grant
+        # Only the mount's serialized Grep path uses this cache. Read evidence never does.
+        self._normalized: OrderedDict[tuple[bytes, bytes, bytes], bytes] = OrderedDict()
+        self._cache_size = 0
         self.root = root / code_path(grant["directory"])
         self.identity = CheckoutIdentity(self.root, grant["physical_key"])
         self._identity()
@@ -130,6 +136,10 @@ class CodeCheckoutReader:
                 raise CodeKnowledgeError("CODE_CHECKOUT_FORMAT_UNSUPPORTED")
             yield connection
             after = os.fstat(descriptor)
+            live = os.stat(self.root / ".svn/wc.db", follow_symlinks=False)
+            self._identity()
+            if not os.path.samestat(live, after):
+                raise CodeKnowledgeError("CODE_CHECKOUT_CHANGED")
             if (before.st_ino, before.st_size, before.st_mtime_ns) != (
                 after.st_ino,
                 after.st_size,
@@ -151,7 +161,12 @@ class CodeCheckoutReader:
                 os.close(directory)
 
     def tracked(
-        self, path: str, *, directory: bool = False, search_parent: bool = False
+        self,
+        path: str,
+        *,
+        directory: bool = False,
+        search_parent: bool = False,
+        metadata: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         path = code_path(path, root=directory)
         in_scope = path_in_scope(path, self.grant["allowed_paths"])
@@ -165,7 +180,7 @@ class CodeCheckoutReader:
         )
         if not in_scope and not parent:
             raise CodeKnowledgeError("CODE_SOURCE_PATH_DENIED")
-        with self._metadata() as conn:
+        with self._metadata() if metadata is None else nullcontext(metadata) as conn:
             rows = conn.execute(
                 "SELECT n.*,r.uuid FROM NODES n JOIN REPOSITORY r ON r.id=n.repos_id WHERE local_relpath=?",
                 (path,),
@@ -262,8 +277,40 @@ class CodeCheckoutReader:
                 )
             cursor = rows[-1][0]
 
-    def verified_text(self, path: str) -> dict[str, Any]:
-        row = self.tracked(path)
+    @contextmanager
+    def search_session(self) -> Iterator[Callable[[str], bytes]]:
+        """One pinned, checked SVN metadata handle for a bounded scan."""
+        with self._metadata() as conn:
+
+            def load(path: str) -> bytes:
+                row = self.tracked(path, metadata=conn)
+                pristine, working = self._verified_pair(path, row)
+                props = row["properties"]
+                if props is not None and (not isinstance(props, bytes) or len(props) > 65536):
+                    raise CodeKnowledgeError("CODE_CHECKOUT_METADATA_INVALID")
+                key = (
+                    sha256(pristine).digest(),
+                    sha256(working).digest(),
+                    sha256(props).digest() if props is not None else b"",
+                )
+                if key in self._normalized:
+                    self._normalized.move_to_end(key)
+                    return self._normalized[key]
+                text, _ = self._normalize(pristine, working, props)
+                raw = text.encode("utf-8")
+                if len(raw) <= SEARCH_CACHE_BYTES:
+                    while self._normalized and (
+                        self._cache_size + len(raw) > SEARCH_CACHE_BYTES
+                        or len(self._normalized) >= SEARCH_CACHE_ENTRIES
+                    ):
+                        self._cache_size -= len(self._normalized.popitem(last=False)[1])
+                    self._normalized[key] = raw
+                    self._cache_size += len(raw)
+                return raw
+
+            yield load
+
+    def _verified_pair(self, path: str, row: dict[str, Any]) -> tuple[bytes, bytes]:
         checksum = row["checksum"]
         if not isinstance(checksum, str) or not re.fullmatch(r"\$sha1\$[0-9a-f]{40}", checksum):
             raise CodeKnowledgeError("CODE_CHECKOUT_METADATA_INVALID")
@@ -274,9 +321,13 @@ class CodeCheckoutReader:
         if sha1(pristine).hexdigest() != checksum:  # SVN format-31's own content address.
             raise CodeKnowledgeError("CODE_CHECKOUT_PRISTINE_CHANGED")
         working = _read_beneath(self.root, path, MAX_FILE)
+        return pristine, working
+
+    @staticmethod
+    def _normalize(pristine: bytes, working: bytes, props: bytes | None) -> tuple[str, str]:
         text, encoding = decode_source(pristine)
-        actual, _ = decode_source(working)
-        properties = svn_properties(row["properties"])
+        actual = text if pristine == working else decode_source(working)[0]
+        properties = svn_properties(props)
         if "svn:special" in properties:
             raise CodeKnowledgeError("CODE_SOURCE_PATH_DENIED")
         equivalent, expected = actual, text
@@ -309,6 +360,12 @@ class CodeCheckoutReader:
         if equivalent != expected:
             raise CodeKnowledgeError("CODE_CHECKOUT_DIRTY")
         text = text.replace("\r\n", "\n").replace("\r", "\n")
+        return text, encoding
+
+    def verified_text(self, path: str) -> dict[str, Any]:
+        row = self.tracked(path)
+        pristine, working = self._verified_pair(path, row)
+        text, encoding = self._normalize(pristine, working, row["properties"])
         return dict(
             text=text,
             repository_content_hash=sha256(pristine).hexdigest(),

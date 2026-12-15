@@ -537,3 +537,173 @@ def test_oversized_dependency_does_not_abort_search_or_weaken_direct_read(setup,
     finally:
         batch.close()
     assert sandbox.usage() == (0, 0)
+
+
+def test_literal_search_reuses_verified_content_but_detects_changed_files(setup, monkeypatch):
+    import app.python_runtime.code_checkout_reader as checkout
+
+    reader, sandbox, _ = setup
+    for n in range(35):
+        add_file(reader, f"src/Other{n}.cpp", f"// ignored {n}".encode())
+    calls = []
+    decode = checkout.decode_source
+
+    def counted(raw):
+        calls.append(len(raw))
+        return decode(raw)
+
+    monkeypatch.setattr(checkout, "decode_source", counted)
+    for pattern in ("发布|never", "reject"):
+        batch = SourceSearchBatch(sandbox, reader, search_options({"pattern": pattern}))
+        try:
+            batch.prepare("src")
+            assert batch.scanned == 37 and batch._sequence == len(batch.paths) == 2
+        finally:
+            batch.close()
+        assert len(calls) == 37
+    (reader.root / "src/Other1.cpp").write_text("// changed")
+    batch = SourceSearchBatch(sandbox, reader, search_options({"pattern": "ignored"}))
+    try:
+        with pytest.raises(CodeKnowledgeError, match="CODE_CHECKOUT_DIRTY"):
+            batch.prepare("src")
+    finally:
+        batch.close()
+
+
+def test_regex_batches_count_quota_once_and_do_not_shortcut_case(setup, monkeypatch):
+    reader, sandbox, _ = setup
+    calls = []
+    original = type(sandbox).partition_usage
+
+    def census(self):
+        calls.append(1)
+        return original(self)
+
+    monkeypatch.setattr(type(sandbox), "partition_usage", census)
+    for n in range(35):
+        add_file(reader, f"src/Other{n}.cpp", b"// ignored")
+    for pattern, count in (("REJECT", 2), ("^//.*review", 1)):
+        calls.clear()
+        batch = SourceSearchBatch(sandbox, reader, search_options({"pattern": pattern, "-i": True}))
+        try:
+            batch.prepare("src")
+            assert batch.batches == len(calls) == 2
+            assert len(batch.paths) == count
+        finally:
+            batch.close()
+
+
+def test_batch_quota_failure_preserves_prior_reservations(setup):
+    _, sandbox, _ = setup
+    sandbox.limits = JobSandboxLimits(capacity_bytes=20, max_file_bytes=20)
+    old = sandbox.reserve_runtime_artifact(relative_path="work/original.md", maximum_size_bytes=5)
+    try:
+        with pytest.raises(JobSandboxError, match="capacity"):
+            sandbox.reserve_runtime_batch([("work/1.md", 10), ("work/2.md", 10)])
+        assert set(sandbox._pending) == {old.token}
+    finally:
+        sandbox.release_runtime_artifact(old)
+
+
+def test_resume_only_current_grant_and_measure_host_search(setup):
+    reader, sandbox, mount = setup
+    reader.grant.update(source_id="src", checkout_id="co")
+    update = "mcp__knowledge__knowledge_svn_update"
+    hooks = _code_source_hook_options(
+        SimpleNamespace(hook_matcher=lambda **k: SimpleNamespace(**k)),
+        sandbox,
+        SimpleNamespace(
+            timeout_seconds=300, effective_tool_names=("Read", "Grep", update), mcp_bindings=()
+        ),
+        ToolCallBudget(20),
+    )["hooks"]
+    before = hooks["PreToolUse"][0].hooks[0]
+    compact = hooks["PreCompact"][0].hooks[0]
+
+    async def run():
+        mount.evidence.extend(f"ev-{n}" for n in range(10))
+        await compact({}, None, None)
+        grep = {
+            "tool_name": "Grep",
+            "tool_input": {"path": "source/src", "pattern": "private-search"},
+        }
+        result = (await before(grep, "scan", None))["hookSpecificOutput"]
+        assert "ev-9" in result["additionalContext"] and "ev-0" not in result["additionalContext"]
+        assert result["updatedInput"]["head_limit"] == 40
+        await mount.after_native("scan", {"content": "", "filenames": []})
+        assert not mount.resume_pending
+        events = [{"status": "SUCCEEDED", "tool_call_id": "scan"}]
+        mount.apply_denials(events)
+        metrics = events[0]["source_metrics"]
+        assert (
+            metrics["scanned_files"] == 2 and metrics["duration_ms"] >= metrics["prepare_ms"] >= 0
+        )
+        assert metrics["lock_wait_ms"] >= 0 and "private-search" not in str(metrics)
+        assert not mount._metrics
+        identity = {"knowledge_base_id": "kb", "environment": "synthetic"}
+        mount.answers.analyses["synthetic-analysis"] = identity
+        args = {"source_id": "src", "checkout_id": "co", "revision": 7, **identity}
+        assert await mount.investigation_hint(update, {**args, "environment": "other"}) == (
+            "",
+            False,
+        )
+        result = await before({"tool_name": update, "tool_input": args}, "again", None)
+        assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "synthetic-analysis" in str(result) and "ev-9" in str(result)
+        assert await mount.investigation_hint(update, {**args, "revision": 8}) == ("", False)
+        await compact({}, None, None)
+        mount.check = lambda _: {**reader.grant, "revision": 8}
+        result = await before(grep, "expired", None)
+        assert (
+            "ev-9" not in str(result)
+            and result["hookSpecificOutput"]["permissionDecision"] == "deny"
+        )
+
+    asyncio.run(run())
+
+
+def test_metadata_replacement_during_scan_fails_even_with_identical_bytes(setup):
+    reader, sandbox, mount = setup
+    metadata = reader.root / ".svn" / "wc.db"
+    replacement = metadata.with_suffix(".replacement")
+    replacement.write_bytes(metadata.read_bytes())
+    with pytest.raises(CodeKnowledgeError, match="CODE_CHECKOUT_CHANGED"):
+        with reader.search_session() as load:
+            assert load("src/订单.cpp")
+            replacement.replace(metadata)
+
+
+def test_read_defaults_remain_overridable_and_evidence_is_rechecked(setup, monkeypatch):
+    reader, _, mount = setup
+    add_file(reader, "src/large.cpp", b"// line\n" * 500)
+    args = {"file_path": "source/src/large.cpp"}
+    calls = []
+    read = reader.read
+
+    def observe(*args):
+        calls.append(1)
+        return read(*args)
+
+    monkeypatch.setattr(reader, "read", observe)
+
+    async def run():
+        result = await mount.before_native("Read", args, "r1")
+        assert result["limit"] == 120 and len(calls) == 1
+        (reader.root / "src/large.cpp").write_text("// changed")
+        response = {
+            "type": "text",
+            "file": {
+                "filePath": result["file_path"],
+                "content": "fixture",
+                "numLines": 120,
+                "startLine": 1,
+                "totalLines": 500,
+            },
+        }
+        with pytest.raises(CodeKnowledgeError, match="CODE_CHECKOUT_DIRTY"):
+            await mount.after_native("r1", response)
+        assert len(calls) == 2 and not mount.evidence and not mount.pending
+
+    assert mount.authorize("Read", {**args, "limit": 400})["limit"] == 400
+    calls.clear()
+    asyncio.run(run())

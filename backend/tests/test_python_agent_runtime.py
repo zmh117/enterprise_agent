@@ -2284,6 +2284,7 @@ def test_python_runtime_exposes_only_the_fixed_remote_tool_mcp_server() -> None:
             },
         }
     }
+    assert captured["effort"] == binding.effort_level
     assert captured["allowed_tools"] == []
     assert captured["max_buffer_size"] == 64 * 1024 * 1024
     assert (

@@ -446,6 +446,28 @@ class JobSandbox:
     ) -> SandboxRuntimeArtifactReservation:
         """Reserve one final work/output slot with an unpublished staging name."""
 
+        return self.reserve_runtime_batch([(relative_path, maximum_size_bytes)])[0]
+
+    def reserve_runtime_batch(
+        self, requests: list[tuple[str, int]]
+    ) -> list[SandboxRuntimeArtifactReservation]:
+        """One filesystem census under the quota lock. Pending slots count immediately."""
+        with self._budget_lock:
+            usage = self.partition_usage()
+            reserved = []
+            pending_before = set(self._pending)
+            try:
+                for relative, maximum in requests:
+                    reserved.append(self._reserve_artifact_locked(relative, maximum, usage))
+            except BaseException:
+                for token in self._pending.keys() - pending_before:
+                    self._pending.pop(token)
+                raise
+            return reserved
+
+    def _reserve_artifact_locked(
+        self, relative_path: str, maximum_size_bytes: int, usage: dict[str, tuple[int, int]]
+    ) -> SandboxRuntimeArtifactReservation:
         path = PurePosixPath(relative_path)
         if (
             path.is_absolute()
@@ -462,28 +484,32 @@ class JobSandbox:
                 "sandbox_file_limit_exceeded",
                 "Runtime artifact exceeds the sandbox file limit",
             )
-        with self._budget_lock:
-            target = self.path / relative_path
-            self._reject_symlinks(target)
-            if target.exists() or relative_path in self._runtime_artifacts:
-                self._deny("sandbox_entry_conflict", "Runtime artifact already exists")
-            token = self._reserve_locked(
-                partition="work_outputs",
-                expected_size_bytes=maximum_size_bytes,
-                relative_path=relative_path,
-            )
-            staging_name = f".{path.name}.{token.rsplit(':', 1)[-1]}.partial"
-            staging_relative_path = str(path.with_name(staging_name))
-            self._pending[token].staging_relative_path = staging_relative_path
-            staging = self.path / staging_relative_path
-            self._reject_symlinks(staging)
-            staging.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            return SandboxRuntimeArtifactReservation(
-                token=token,
-                relative_path=relative_path,
-                staging_relative_path=staging_relative_path,
-                maximum_size_bytes=maximum_size_bytes,
-            )
+        target = self.path / relative_path
+        self._reject_symlinks(target)
+        if (
+            target.exists()
+            or relative_path in self._runtime_artifacts
+            or any(slot.relative_path == relative_path for slot in self._pending.values())
+        ):
+            self._deny("sandbox_entry_conflict", "Runtime artifact already exists")
+        token = self._reserve_locked(
+            partition="work_outputs",
+            expected_size_bytes=maximum_size_bytes,
+            usage=usage,
+            relative_path=relative_path,
+        )
+        staging_name = f".{path.name}.{token.rsplit(':', 1)[-1]}.partial"
+        staging_relative_path = str(path.with_name(staging_name))
+        self._pending[token].staging_relative_path = staging_relative_path
+        staging = self.path / staging_relative_path
+        self._reject_symlinks(staging)
+        staging.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return SandboxRuntimeArtifactReservation(
+            token=token,
+            relative_path=relative_path,
+            staging_relative_path=staging_relative_path,
+            maximum_size_bytes=maximum_size_bytes,
+        )
 
     def publish_runtime_artifact(
         self,
@@ -796,8 +822,10 @@ class JobSandbox:
         relative_path: str = "",
         replacing_size_bytes: int = 0,
         replacing_file: bool = False,
+        usage: dict[str, tuple[int, int]] | None = None,
     ) -> str:
-        usage = self.partition_usage()
+        if usage is None:
+            usage = self.partition_usage()
         pending = list(self._pending.values())
         partition_count = usage[partition][0] + sum(
             1 for item in pending if item.partition == partition

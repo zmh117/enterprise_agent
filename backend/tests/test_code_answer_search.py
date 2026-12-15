@@ -349,3 +349,25 @@ def test_environment_revocation_during_reranking_cannot_return_evidence(indexing
             ),
             search_id="revoked-search",
         )
+
+
+def test_code_retrieval_timing_distinguishes_health_and_execution(indexing):
+    from app.modules.knowledge.application.retrieval_timing import RetrievalTiming, retrieval_timing
+
+    missing = RetrievalTiming(0)
+    with retrieval_timing(missing):
+        assert not search(indexing)["documents"]
+    assert {"embedding_check", "vector_check", "rerank_check"} <= missing.stage_ms.keys()
+    assert not {"embedding", "vector_search", "rerank"} & missing.stage_ms.keys()
+    failure = RetrievalTiming(0)
+    reranker = Reranker()
+    reranker.available = False
+    with retrieval_timing(failure), pytest.raises(RuntimeError):
+        search(indexing, reranker=reranker)
+    assert failure.stopped_stage == "rerank_check" and "rerank" not in failure.stage_ms
+    publish(indexing, 100)
+    success = RetrievalTiming(0)
+    with retrieval_timing(success):
+        assert search(indexing)["documents"]
+    assert {"embedding", "vector_search", "rerank", "readability"} <= success.stage_ms.keys()
+    assert success.stopped_stage is None

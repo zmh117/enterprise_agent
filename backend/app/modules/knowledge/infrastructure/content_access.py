@@ -2,6 +2,8 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from threading import get_ident
 import sqlite3
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -18,6 +20,30 @@ from app.modules.knowledge.infrastructure.vector_repository import VectorReposit
 from app.modules.knowledge.infrastructure.vector_clients import QdrantClient
 from app.shared.database import Database, assert_external_io_allowed
 from app.shared.io_deadline import IODeadlineExceeded
+
+
+class _ContentScope:
+    def __init__(self, stack: ExitStack) -> None:
+        self.stack = stack
+        self.owner = get_ident()
+        self.handles: dict[tuple[object, str, str, str], KnowledgeContent] = {}
+
+
+_SCOPE: ContextVar[_ContentScope | None] = ContextVar("knowledge_content_scope", default=None)
+
+
+@contextmanager
+def content_scope() -> Iterator[None]:
+    """One synchronous MCP dispatch, nested inside its authenticated principal."""
+    with ExitStack() as stack:
+        scope = _ContentScope(stack)
+        token = _SCOPE.set(scope)
+        try:
+            yield
+        finally:
+            _SCOPE.reset(token)
+            scope.owner = -1
+            scope.handles.clear()
 
 
 class PlatformStorageCredentials:
@@ -62,6 +88,40 @@ class ManagedContentAccess:
         self, config: dict[str, Any] | None, *, knowledge_base_id: str, revision_id: str
     ) -> Iterator[KnowledgeContent]:
         checked = storage_config(config)
+        scope = _SCOPE.get()
+        # Only platform storage without a credential reference is eligible.
+        # External connections and secret-backed endpoints keep live resolution.
+        if (
+            scope is None
+            or scope.owner != get_ident()
+            or not revision_id
+            or not knowledge_base_id
+            or checked is None
+            or checked["postgres"]["mode"] != "platform"
+            or checked["qdrant"]["api_key_ref"]
+        ):
+            with self._connect(checked, knowledge_base_id, revision_id) as handle:
+                yield handle
+            return
+
+        assert_external_io_allowed("knowledge_content_connection")
+        key = (self, knowledge_base_id, revision_id, checked["qdrant"]["url"])
+        if key not in scope.handles:
+            connection = self._connect(checked, knowledge_base_id, revision_id)
+            if len(scope.handles) >= 16:
+                with connection as handle:
+                    yield handle
+                return
+            scope.handles[key] = scope.stack.enter_context(connection)
+        try:
+            yield scope.handles[key]
+        except (sqlite3.DatabaseError, PostgresError) as exc:
+            raise KnowledgeGovernanceError("knowledge_storage_unavailable") from exc
+
+    @contextmanager
+    def _connect(
+        self, checked: dict[str, Any] | None, knowledge_base_id: str, revision_id: str
+    ) -> Iterator[KnowledgeContent]:
         with ExitStack() as cleanup:
             if checked is None:
                 try:

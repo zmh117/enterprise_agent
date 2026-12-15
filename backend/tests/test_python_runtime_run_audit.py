@@ -65,6 +65,7 @@ def test_code_tool_audit_keeps_denial_and_pending_status_without_source_bodies(t
                 "status": "DENIED",
                 "error_code": "CODE_SOURCE_SENSITIVE",
                 "response_summary": {"text": "DO_NOT_COPY"},
+                "source_metrics": {"duration_ms": 42, "scan_bytes": -1, "pattern": "DO_NOT_COPY"},
             },
             {
                 "tool_call_id": "glob-2",
@@ -80,6 +81,9 @@ def test_code_tool_audit_keeps_denial_and_pending_status_without_source_bodies(t
         ("Glob", "STARTED"),
     ]
     assert audit["tool_executions"][0]["error_code"] == "CODE_SOURCE_SENSITIVE"
+    assert audit["tool_executions"][0]["source_metrics"] == {"duration_ms": 42}
+    assert "started_at" in audit["tool_executions"][0]
+    assert "source_metrics" not in audit["tool_executions"][1]
     assert audit["summary"]["tool_call_count"] == 2
     assert "DO_NOT_COPY" not in json.dumps(audit)
     assert audit["sdk_messages"] == []
@@ -363,3 +367,48 @@ def test_audit_chunks_round_trip_complete_unicode_and_detect_tampering() -> None
             expected_sha256=digest,
             expected_count=len(tampered),
         )
+
+
+def test_long_tool_history_projects_every_terminal_event():
+    from app.python_runtime.tool_policy import normalize_tool_events
+
+    events = [
+        {"tool_call_id": f"t-{i}", "tool_name": "Grep", "status": status, "duration_ms": i}
+        for i in range(500)
+        for status in ("STARTED", "SUCCEEDED")
+    ]
+    result = normalize_tool_events(events, {"protocol_version": "1.5"})
+    assert len(result) == 1000
+    assert result[-1]["status"] == "SUCCEEDED" and result[-1]["duration_ms"] == 499
+
+
+def test_stream_usage_updates_single_model_call_without_partial_text(tmp_path):
+    from app.python_runtime.sdk_event_normalizer import SdkEventNormalizer
+
+    audit = SdkEventNormalizer()
+    recorder = RunAuditRecorder(
+        replace(_context("synthetic"), retrieved_context={"code_source": {"job_id": "job"}}),
+        system_prompt="synthetic",
+        raw_api_dir=tmp_path,
+        permission_snapshot={},
+    )
+    recorder.response_usage = audit.response_usage
+
+    def stream(event, **extra):
+        audit.consume({"type": "stream_event", "event": event, **extra})
+
+    stream({"type": "message_start", "message": {"id": "msg1", "usage": {"input_tokens": 11}}})
+    for n in (0, 3):
+        message = {"type": "assistant", "message": {"id": "msg1", "usage": {"output_tokens": n}}}
+        audit.consume(message)
+        recorder.observe_message(message)
+    stream({"type": "content_block_delta", "delta": {"text": "DO_NOT_COPY"}})
+    stream({"type": "message_delta", "usage": {"output_tokens": 9}})
+    stream({"type": "message_delta", "usage": {"output_tokens": 100}}, parent_tool_use_id="child")
+    stream({"type": "message_stop"})
+    stream({"type": "message_delta", "usage": {"output_tokens": 99}})
+    data = recorder.finalize(status="SUCCEEDED")
+    assert len(audit.events) == len(data["model_requests"]) == 1
+    for usage in (audit.events[0]["payload"]["usage"], data["model_requests"][0]["usage"]):
+        assert usage["output_tokens"] == 9 and usage["input_tokens"] == 11
+    assert "DO_NOT_COPY" not in str(data)

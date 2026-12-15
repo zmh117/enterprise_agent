@@ -310,29 +310,32 @@ class KnowledgeSearch:
 
         def check() -> None:
             budget.check()
-            if self.access.authenticate(token, "knowledge_search") != access:
-                raise KnowledgeGovernanceError("knowledge_authorization_changed")
-            self.resources.recheck(pin)
-            current = selected_environment(
-                request.environment, self.resources.store.code_environments(pin.revision_id)
-            )
-            if current["id"] != environment["id"]:
-                raise CodeKnowledgeError("CODE_ENVIRONMENT_MISMATCH")
+            with stage("access_check"):
+                if self.access.authenticate(token, "knowledge_search") != access:
+                    raise KnowledgeGovernanceError("knowledge_authorization_changed")
+            with stage("resource_recheck"):
+                self.resources.recheck(pin)
+                current = selected_environment(
+                    request.environment, self.resources.store.code_environments(pin.revision_id)
+                )
+                if current["id"] != environment["id"]:
+                    raise CodeKnowledgeError("CODE_ENVIRONMENT_MISMATCH")
 
         chain = self.access.budget(access.job_id, deadline_ms=chain_deadline)
         with chain.activate():
             # Only the control plane may inspect the private user request to confirm
             # that this numeric version was explicitly supplied. Never infer HEAD/BASE.
-            declared = self.code_history.code_history(
-                token=token,
-                request={
-                    "action": "search_context",
-                    "environment": environment["code"],
-                    "knowledge_base_id": pin.knowledge_base_id,
-                    "resource_revision_id": pin.revision_id,
-                    "requested_revision": revision,
-                },
-            )
+            with stage("code_history"):
+                declared = self.code_history.code_history(
+                    token=token,
+                    request={
+                        "action": "search_context",
+                        "environment": environment["code"],
+                        "knowledge_base_id": pin.knowledge_base_id,
+                        "resource_revision_id": pin.revision_id,
+                        "requested_revision": revision,
+                    },
+                )
             if (
                 declared.get("environment_id") != environment["id"]
                 or declared.get("requested_revision") != revision

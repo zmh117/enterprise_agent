@@ -222,19 +222,22 @@ def _code_source_hook_options(
         try:
             if not isinstance(args, dict):
                 raise CodeKnowledgeError("CODE_SOURCE_INPUT_INVALID")
+            hint, duplicate = await mount.investigation_hint(str(name), args)
+            if duplicate:
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": hint,
+                    }
+                }
             if name in exact:
                 updated = args  # Frozen MCP bridge independently validates schema and principal.
             elif name in ALLOWED_FILE_TOOLS and name in context.effective_tool_names:
                 call_id = str(tool_use_id or event.get("tool_use_id") or "")
-                if not call_id:
-                    raise CodeKnowledgeError("CODE_SOURCE_CALL_ID_REQUIRED")
-                field = "path" if name in {"Glob", "Grep"} else "file_path"
-                args = sandbox.normalize_source_alias(str(name), args)
-                if mount.owns_path(args.get(field)):
-                    updated = await mount.before_native(str(name), args, call_id)
-                else:
-                    updated = sandbox.authorize_tool(str(name), args)
-                    sandbox_calls.add(call_id)
+                updated = await _source_file_input(
+                    sandbox, mount, sandbox_calls, str(name), args, call_id
+                )
             else:
                 raise CodeKnowledgeError("CODE_SOURCE_TOOL_DENIED")
             return {
@@ -242,6 +245,7 @@ def _code_source_hook_options(
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "allow",
                     "updatedInput": updated,
+                    **({"additionalContext": hint} if hint else {}),
                 }
             }
         except Exception as exc:
@@ -258,6 +262,12 @@ def _code_source_hook_options(
         call_id = tool_use_id or event.get("tool_use_id", "")
         sandbox_calls.discard(call_id)
         await mount.failed(call_id)
+        return {}
+
+    async def compact(
+        _event: dict[str, Any], _tool_use_id: str | None, _context: Any
+    ) -> dict[str, Any]:
+        mount.resume_pending = mount.grant is not None and not mount.closing
         return {}
 
     async def stop(
@@ -289,9 +299,29 @@ def _code_source_hook_options(
             "PreToolUse": [sdk.hook_matcher(hooks=[before], on_failure="block")],
             "PostToolUse": [sdk.hook_matcher(hooks=[after], on_failure="block")],
             "PostToolUseFailure": [sdk.hook_matcher(hooks=[failed], on_failure="block")],
+            "PreCompact": [sdk.hook_matcher(hooks=[compact])],
             "Stop": [sdk.hook_matcher(hooks=[stop], on_failure="block")],
         },
     }
+
+
+async def _source_file_input(
+    sandbox: JobSandbox,
+    mount: CodeSourceMount,
+    sandbox_calls: set[str],
+    name: str,
+    args: dict[str, Any],
+    call_id: str,
+) -> dict[str, Any]:
+    if not call_id:
+        raise CodeKnowledgeError("CODE_SOURCE_CALL_ID_REQUIRED")
+    field = "path" if name in {"Glob", "Grep"} else "file_path"
+    args = sandbox.normalize_source_alias(name, args)
+    if mount.owns_path(args.get(field)):
+        return await mount.before_native(name, args, call_id)
+    updated = sandbox.authorize_tool(name, args)
+    sandbox_calls.add(call_id)
+    return updated
 
 
 async def _source_post_tool(
@@ -1075,6 +1105,7 @@ class FixedMcpClaudeSdkClient(ClaudeSdkClient):
 
         return sdk.options(
             model=binding.model,
+            effort=getattr(binding, "effort_level", None),
             system_prompt=build_system_prompt(context),
             mcp_servers=server,
             strict_mcp_config=True,

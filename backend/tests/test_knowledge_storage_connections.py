@@ -535,3 +535,68 @@ def test_search_platform_bridge_and_ones_all_read_the_selected_content_database(
             search(f)
     finally:
         remote.close()
+
+
+def test_scoped_platform_content_reuse_is_bounded_and_closes_on_failure():
+    from types import SimpleNamespace
+    from app.modules.knowledge.infrastructure.content_access import content_scope
+
+    opens, closed = [], []
+
+    def client(**kwargs):
+        return SimpleNamespace(http=SimpleNamespace(close=lambda: closed.append(1)))
+
+    def credentials(config, base, rev):
+        opens.append((base, rev))
+        return {}
+
+    access = ManagedContentAccess(None, credentials, qdrant_factory=client)
+
+    def take(base="kb", rev="rev", port=6333, ref=""):
+        config = {
+            "postgres": {"mode": "platform"},
+            "qdrant": {"url": f"http://knowledge-qdrant:{port}", "api_key_ref": ref},
+        }
+        with access.open(config, knowledge_base_id=base, revision_id=rev) as content:
+            return content
+
+    with pytest.raises(RuntimeError, match="simulated"):
+        with content_scope():
+            first = take()
+            for _ in range(10):
+                assert take() is first
+            assert len(opens) == 1 and not closed
+            assert take("other") is not first
+            assert take(rev="new") is not first
+            assert take(port=6334) is not first
+            with content_scope():
+                assert take() is not first
+            assert len(closed) == 1 and take() is first
+            assert take(ref="secret://platform/synthetic") is not take(
+                ref="secret://platform/synthetic"
+            )
+            assert len(closed) == 3
+            for i in range(20):
+                take(rev=f"r-{i}")
+            assert len(opens) - len(closed) == 16
+            raise RuntimeError("simulated")
+    assert len(opens) == len(closed)
+    with content_scope():
+        assert take() is not first
+    assert len(opens) == len(closed)
+
+
+def test_scoped_content_database_errors_are_mapped_on_reuse():
+    import sqlite3
+    from app.modules.knowledge.infrastructure.content_access import content_scope
+
+    config = {
+        "postgres": {"mode": "platform"},
+        "qdrant": {"url": "http://knowledge-qdrant:6333", "api_key_ref": ""},
+    }
+    access = ManagedContentAccess(None, lambda *args: {})
+    with content_scope():
+        for _ in range(2):
+            with pytest.raises(KnowledgeGovernanceError, match="knowledge_storage_unavailable"):
+                with access.open(config, knowledge_base_id="kb", revision_id="rv"):
+                    raise sqlite3.OperationalError("synthetic")

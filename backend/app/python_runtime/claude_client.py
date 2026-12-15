@@ -276,9 +276,16 @@ class ClaudeSdkClient:
             tool_call_budget=tool_call_budget,
             turn_budget=turn_budget,
         )
-        browser = BrowserAnswer(self.answer_observer, self.process_observer) if self.answer_observer else None
-        if browser:
-            options.include_partial_messages = True
+        browser = (
+            BrowserAnswer(self.answer_observer, self.process_observer)
+            if self.answer_observer
+            else None
+        )
+        if browser or sandbox.source_mount is not None:
+            if isinstance(options, dict):
+                options["include_partial_messages"] = True
+            else:
+                options.include_partial_messages = True
         run_audit_recorder = RunAuditRecorder(
             runtime_context,
             system_prompt=build_system_prompt(runtime_context),
@@ -292,6 +299,7 @@ class ClaudeSdkClient:
         parsed_tool_calls: dict[str, dict[str, Any]] = {}
         final_answer = ""
         audit = SdkEventNormalizer()
+        run_audit_recorder.response_usage = audit.response_usage
         self.last_runtime_events = []
         self.last_accounting = unavailable_accounting()
 
@@ -299,7 +307,12 @@ class ClaudeSdkClient:
             nonlocal final_answer
             async with aclosing(sdk.query(prompt=prompt, options=options)) as messages:
                 async for message in messages:
-                    if observe_partial(browser, message):
+                    if observe_partial(browser, message) or sdk_message_type(message) in {
+                        "streamevent",
+                        "stream_event",
+                    }:
+                        # Use only the usage counters. Partial text and thinking are not audit events.
+                        audit.response_usage.stream(message)
                         continue
                     audit.consume(message)
                     run_audit_recorder.observe_message(message)
@@ -938,6 +951,9 @@ def build_system_prompt(context: AgentExecutionContext) -> str:
                 "numeric SVN revision. Use knowledge_svn_update only when applicable evidence is missing. "
                 "After it succeeds, source_access.directory is the container-local read-only checkout root. "
                 "Read/Glob/Grep are restricted to its authorized paths; no source access exists before that grant. "
+                "Start in the narrowest known directory. Combine compatible exact symbols in one case-sensitive Grep (A|B) over the same scope. "
+                "Use files_with_matches for broad discovery, then read small ranges around hits. Defaults are 40 Grep results and 120 Read lines. "
+                "Reuse acquired evidence IDs. Once the question is supported, save and answer without exploring unrelated branches. "
                 "Use Grep on an authorized source directory or file; glob narrows filenames (*, **, ?, [] and one bounded extension brace group); type supports cpp/c/vue/js/ts/json/xml/java/py/cs/sql. "
                 "Use output_mode=content for original paths, line numbers and up to 5 context lines (-A/-B/-C); "
                 "head_limit is capped at 200; context is capped at 5. Runtime automatically scans verified source in batches; 64 candidates is no longer a query limit. "
