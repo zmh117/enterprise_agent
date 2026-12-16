@@ -409,3 +409,54 @@ def test_environment_name_already_ending_in_environment_is_explicit(bridge):
     db = bridge[0].db
     db.execute("UPDATE platform_environment SET display_name='生产环境' WHERE id='code-env-a'")
     assert declared_environment(db, "在生产环境下查询 SVN r100")["id"] == "code-env-a"
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "running", "cancel", "short", "other"])
+def test_checkout_wait_is_bounded_and_rechecks_original_job(bridge, monkeypatch, outcome):
+    from app.modules.knowledge.infrastructure import code_history_bridge as module
+
+    handler, _, access, pin, config, args = bridge
+    first = handler._begin(access, pin, config, args, "code-env-a")
+    analysis = handler.operations.row("code_analysis", first["analysis_id"])
+    context = handler._context(access, pin, config, analysis, "code-env-a")
+    elapsed = 0.0
+    checks = []
+
+    def sleep(delay):
+        nonlocal elapsed
+        assert handler.db.current_unit_of_work is None
+        elapsed += delay
+        if outcome == "succeeded":
+            confirm(handler.operations, context, analysis)
+        elif outcome == "cancel":
+            handler.db.execute(
+                "UPDATE agent_runtime_invocation SET cancel_requested_at=? WHERE invocation_id=?",
+                (context.deadline_at, context.invocation_id),
+            )
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=sleep, monotonic=lambda: elapsed))
+    budget = SimpleNamespace(
+        remaining=lambda: 1 if outcome == "short" else 30, check=lambda: checks.append(elapsed)
+    )
+    monkeypatch.setattr(module, "current_budget", lambda: budget)
+    if outcome == "other":
+        access = replace(access, job_id="different")
+
+    def poll():
+        return handler._poll(access, pin, config, first["operation_id"], "code-env-a")
+
+    if outcome == "cancel":
+        with pytest.raises(CodeKnowledgeError, match="CODE_EXECUTION_ENDED"):
+            poll()
+        assert elapsed == 0.25
+    elif outcome == "other":
+        with pytest.raises(CodeKnowledgeError, match="CODE_OPERATION_MISMATCH"):
+            poll()
+        assert not elapsed
+    elif outcome == "succeeded":
+        assert poll()["state"] == "succeeded" and checks == [0.25]
+        assert poll()["state"] == "succeeded" and checks == [0.25]
+    else:
+        result = poll()
+        assert result["state"] in {"queued", "running"} and "source_access" not in result
+        assert elapsed == (0.0 if outcome == "short" else 5.0)

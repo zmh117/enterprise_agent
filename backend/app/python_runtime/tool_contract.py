@@ -13,6 +13,7 @@ from app.shared.tool_contract import (
     tool_schema_hash,
 )
 
+from . import branch_contract
 from .file_mcp_bridge import LOCAL_FILE_OUTPUT_TOOL
 from .job_sandbox import FILE_TOOL_NAMES
 from .log_evidence_scanner import LOG_EVIDENCE_INPUT_SCHEMA, LOG_EVIDENCE_TOOL
@@ -151,6 +152,28 @@ def build_tool_contract_observation(
             {
                 "server_code": FILE_MCP_SERVER_CODE,
                 "tool_name": LOCAL_FILE_OUTPUT_TOOL,
+                "status": "RUNTIME_DERIVED",
+            }
+        )
+    if branch_contract.eligible(
+        context.retrieved_context.get("code_source"),
+        {item.tool_name for item in context.mcp_bindings if item.server_code == "knowledge-mcp"},
+    ):
+        effective.append(
+            {
+                "server_code": "knowledge-mcp",
+                "tool_name": branch_contract.NAME,
+                "sdk_tool_name": branch_contract.SDK_NAME,
+                "origin": "runtime_derived",
+                "schema_hash": tool_schema_hash(branch_contract.SCHEMA),
+                "authorization_status": "ALLOWED",
+                "dependency_tool_name": "knowledge_svn_update",
+            }
+        )
+        rows.append(
+            {
+                "server_code": "knowledge-mcp",
+                "tool_name": branch_contract.NAME,
                 "status": "RUNTIME_DERIVED",
             }
         )

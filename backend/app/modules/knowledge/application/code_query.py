@@ -39,11 +39,8 @@ class CodeKnowledgeQuery:
         budget = self.access.budget(access.job_id)
         with budget.activate():
             with stage("resource"):
-                pin = self.resources.resolve(base)
-                environment = selected_environment(
-                    arguments["environment"],
-                    self.resources.store.code_environments(pin.revision_id),
-                )
+                pin, enabled = self.resources.resolve_current(base)
+                environment = selected_environment(arguments["environment"], enabled)
 
             def check() -> None:
                 budget.check()
@@ -51,10 +48,8 @@ class CodeKnowledgeQuery:
                     if self.access.authenticate(token, tool) != access:
                         raise KnowledgeGovernanceError("knowledge_authorization_changed")
                 with stage("resource_recheck"):
-                    self.resources.recheck(pin)
                     current = selected_environment(
-                        arguments["environment"],
-                        self.resources.store.code_environments(pin.revision_id),
+                        arguments["environment"], self.resources.recheck(pin)
                     )
                     if current["id"] != environment["id"]:
                         raise CodeKnowledgeError("CODE_ENVIRONMENT_MISMATCH")

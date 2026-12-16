@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING, Protocol, TypeVar
 from threading import Event, Thread
 from app.modules.knowledge.domain.normalization import digest
 from app.python_runtime.file_mcp_bridge import safe_meta
@@ -18,10 +18,33 @@ from app.python_runtime.code_checkout_reader import CodeCheckoutReader
 from app.python_runtime.code_investigation import CodeInvestigation
 from app.python_runtime.code_source_search import SourceSearchBatch
 from app.python_runtime.code_search_options import search_options
-from app.python_runtime.code_answer_finalization import CodeAnswerFinalization
+from app.python_runtime.code_answer_finalization import CodeAnswerFinalization, CriticalReview
 
 if TYPE_CHECKING:
     from app.python_runtime.job_sandbox import JobSandbox
+
+
+class InvestigationBatch(Protocol):
+    active: bool
+    used: bool
+    reviewed: set[str]
+
+    def planning_hint(self) -> str: ...
+
+    async def dispatch(self, arguments: dict[str, Any], deadline: float) -> dict[str, Any]: ...
+
+
+_T = TypeVar("_T")
+
+
+async def _tracked_io(work: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    # 取消 asyncio 等待不会中止工作线程。保留在途占用直至原件读取或证据登记真实返回。
+    task = asyncio.create_task(asyncio.to_thread(work, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
 
 def _call_label(tool: str, call_id: str) -> str:
@@ -48,6 +71,7 @@ class CodeSourceMount:
         self.closing = False
         self.saved_analysis_id: str | None = None
         self.answers = CodeAnswerFinalization()
+        self.critical_review: CriticalReview | None = None
         self._stop = Event()
         self._monitor: Thread | None = None
         self.sandbox: JobSandbox | None = None
@@ -56,6 +80,7 @@ class CodeSourceMount:
         self._started: dict[str, float] = {}
         self._metrics: dict[str, dict[str, int]] = {}
         self.evidence: deque[str] = deque(maxlen=8)
+        self.parallel: InvestigationBatch | None = None
         self.progress = CodeInvestigation()
         self.resume_pending = False
 
@@ -118,8 +143,15 @@ class CodeSourceMount:
     def _recheck(self) -> dict[str, Any]:
         if self.grant is None:
             raise CodeKnowledgeError("CODE_READ_GRANT_REQUIRED")
-        observed = self.check({"action": "grant", "analysis_id": self.grant["analysis_id"]})
+        try:
+            observed = self.check({"action": "grant", "analysis_id": self.grant["analysis_id"]})
+        except Exception:
+            self.closing = True
+            self.answers.unavailable = True
+            raise
         if observed != self.grant:
+            self.closing = True
+            self.answers.unavailable = True
             raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
         return observed
 
@@ -139,7 +171,7 @@ class CodeSourceMount:
         )
         if not (duplicate or self.resume_pending):
             return "", False
-        await asyncio.to_thread(self._recheck)
+        await _tracked_io(self._recheck)
         if self.closing or self.grant != grant or self.answers.unavailable:
             raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
         self.resume_pending = False
@@ -231,7 +263,7 @@ class CodeSourceMount:
             self._metrics[call_id] = {}
         try:
             observed: dict[str, Any] = {"tool": name}
-            authorized = await asyncio.to_thread(self.authorize, name, args, observation=observed)
+            authorized = await _tracked_io(self.authorize, name, args, observation=observed)
             if authorized is None:
                 raise CodeKnowledgeError("CODE_SOURCE_PATH_DENIED")
             observed["arguments"] = authorized
@@ -301,18 +333,29 @@ class CodeSourceMount:
         finally:
             self._metrics[call_id]["prepare_ms"] = round((time.monotonic() - acquired) * 1000)
 
-    async def after_native(self, call_id: str, response: Any) -> dict[str, Any]:
+    async def after_native(
+        self,
+        call_id: str,
+        response: Any,
+        *,
+        progress: CodeInvestigation | None = None,
+        evidence: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        progress = progress or self.progress
+        planner = self.parallel if evidence is None else None
         observed = self.pending.get(call_id)
         if observed is None:
             raise CodeKnowledgeError("CODE_SOURCE_CALL_ID_REQUIRED")
         try:
-            await asyncio.to_thread(self._recheck)
+            await _tracked_io(self._recheck)
             assert self.reader is not None and self.grant is not None
             name = observed["tool"]
             if name == "Grep":
                 self.reader.identity.check()
-                result = self.searches[call_id].render(response, progress=self.progress)
+                result = self.searches[call_id].render(response, progress=progress)
                 result["hookSpecificOutput"]["additionalContext"] += _call_label(name, call_id)
+                if planner is not None:
+                    result["hookSpecificOutput"]["additionalContext"] += planner.planning_hint()
                 return result
             if name == "Read":
                 # Only the real SDK text-Read output structure is accepted. A shape
@@ -326,14 +369,14 @@ class CodeSourceMount:
                 ):
                     raise CodeKnowledgeError("CODE_SOURCE_READ_OUTPUT_UNSUPPORTED")
                 args = observed["arguments"]
-                data = await asyncio.to_thread(
+                data = await _tracked_io(
                     self.reader.read, observed["path"], args["offset"], args["limit"]
                 )
                 if data != observed["data"]:
                     raise CodeKnowledgeError("CODE_CHECKOUT_CHANGED")
                 proof = {k: v for k, v in data.items() if k != "text"}
                 proof.update(kind="file_read", relative_path=observed["path"], tool_call_id=call_id)
-                recorded = await asyncio.to_thread(
+                recorded = await _tracked_io(
                     self.check,
                     {
                         "action": "evidence",
@@ -341,6 +384,14 @@ class CodeSourceMount:
                         "evidence": proof,
                     },
                 )
+                if evidence is not None:
+                    evidence[recorded["evidence_id"]] = (
+                        f"{observed['path']} L{data['line_start']}-{data['line_end']}"
+                    )
+                if evidence is None and self.parallel is not None and not self.parallel.active:
+                    self.parallel.reviewed.add(recorded["evidence_id"])
+                if evidence is None and self.critical_review is not None:
+                    self.critical_review.observe(self.grant["analysis_id"], recorded["evidence_id"])
                 self.answers.verified_read(self.grant["analysis_id"])
                 self.evidence.append(
                     f"{recorded['evidence_id']} L{data['line_start']}-{data['line_end']}"
@@ -365,13 +416,14 @@ class CodeSourceMount:
                         + "-"
                         + str(data["line_end"])
                         + _call_label(name, call_id)
-                        + self.progress.read(
+                        + progress.read(
                             args["file_path"],
                             data["line_start"],
                             data["line_end"],
                             recorded["evidence_id"],
                             metrics=self._metrics[call_id],
-                        ),
+                        )
+                        + (planner.planning_hint() if planner is not None else ""),
                     }
                 }
             # Search output contains only authorized tracked filenames, no excerpts.
@@ -382,12 +434,26 @@ class CodeSourceMount:
             for path in response["filenames"]:
                 if not isinstance(path, str) or not path.startswith(str(self.root) + "/"):
                     raise CodeKnowledgeError("CODE_SOURCE_PATH_DENIED")
-                await asyncio.to_thread(self.reader.tracked, path[len(str(self.root)) + 1 :])
+                await _tracked_io(self.reader.tracked, path[len(str(self.root)) + 1 :])
             return {}
         finally:
             await self.failed(call_id)
 
     async def before_mcp(self, name: str, arguments: dict[str, Any]) -> None:
+        if self.parallel is not None and self.parallel.active:
+            raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
+        if (
+            name == "knowledge_save_code_answer"
+            and self.parallel is not None
+            and self.parallel.used
+            and arguments.get("result", {}).get("support_status") == "supported"
+            and not any(
+                e in self.parallel.reviewed
+                for claim in arguments["result"].get("claims", [])
+                for e in claim.get("evidence_ids", [])
+            )
+        ):
+            raise CodeKnowledgeError("CODE_FILE_EVIDENCE_REQUIRED")
         self.answers.prepare(name, arguments)
         if name != "knowledge_save_code_answer":
             return
@@ -396,6 +462,13 @@ class CodeSourceMount:
                 return
             if self.grant is None or self.grant["analysis_id"] != arguments["analysis_id"]:
                 raise CodeKnowledgeError("CODE_ANALYSIS_MISMATCH")
+            if self.critical_review is not None:
+                if self.answers.unavailable:
+                    raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
+                self.critical_review.check(
+                    arguments,
+                    can_review=not self.closing and not self.answers.reminded and not self.pending,
+                )
             self.closing = True
             await self.condition.wait_for(lambda: not self.pending)
         while True:

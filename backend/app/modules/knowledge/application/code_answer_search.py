@@ -6,7 +6,7 @@ import math
 from typing import Any, Protocol
 
 from app.modules.knowledge.application.ports import EmbeddingPort, QdrantPort, RerankPort
-from app.modules.knowledge.application.retrieval_timing import stage
+from app.modules.knowledge.application.retrieval_timing import current_timing, stage
 from app.modules.knowledge.domain.code_configuration import CODE_CHUNK_PROFILE
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
 from app.modules.knowledge.domain.models import KnowledgeJobAccess, PinnedKnowledgeResource
@@ -35,14 +35,22 @@ class CodeAnswerContent(Protocol):
         revision_id: str,
         allowed_paths: list[str],
     ) -> dict[str, Any]: ...
-    def chunk(
+    def recheck_answers(
         self,
         *,
         index: dict[str, Any],
-        point: dict[str, Any],
+        keys: list[tuple[str, str]],
         allowed_paths: list[str],
         environment_id: str,
-    ) -> dict[str, Any] | None: ...
+    ) -> None: ...
+    def chunks(
+        self,
+        *,
+        index: dict[str, Any],
+        points: list[dict[str, Any]],
+        allowed_paths: list[str],
+        environment_id: str,
+    ) -> list[dict[str, Any] | None]: ...
 
 
 class CodeSearchReceiptPort(Protocol):
@@ -89,6 +97,33 @@ def _check_dependencies(
     with stage("rerank_check"):
         reranker.check()
     check()
+
+
+def _verified_candidates(
+    points: list[dict[str, Any]],
+    store: CodeAnswerContent,
+    index: dict[str, Any],
+    allowed_paths: list[str],
+    environment_id: str,
+) -> list[dict[str, Any] | None]:
+    seen = set()
+    for point in points:
+        score = point.get("score")
+        if (
+            not isinstance(score, (float, int))
+            or isinstance(score, bool)
+            or not math.isfinite(score)
+            or point.get("id") in seen
+        ):
+            raise CodeKnowledgeError("CODE_SEARCH_CANDIDATE_INVALID")
+        seen.add(point.get("id"))
+    with stage("code_candidates"):
+        if (timing := current_timing()) is not None:
+            timing.candidate_count = len(points)
+            timing.candidate_batches = int(bool(points))
+        return store.chunks(
+            index=index, points=points, allowed_paths=allowed_paths, environment_id=environment_id
+        )
 
 
 def search_code_answers(
@@ -154,20 +189,9 @@ def search_code_answers(
         )
     check()
     documents: dict[str, dict[str, Any]] = {}
-    seen = set()
-    for point in points:
-        score = point.get("score")
-        if (
-            not isinstance(score, (float, int))
-            or isinstance(score, bool)
-            or not math.isfinite(score)
-            or point.get("id") in seen
-        ):
-            raise CodeKnowledgeError("CODE_SEARCH_CANDIDATE_INVALID")
-        seen.add(point.get("id"))
-        selected_point = store.chunk(
-            index=index, point=point, allowed_paths=allowed_paths, environment_id=environment_id
-        )
+    verified = _verified_candidates(points, store, index, allowed_paths, environment_id)
+    for point, selected_point in zip(points, verified, strict=True):
+        score = point["score"]
         if selected_point is None:
             continue
         answer, chunk = selected_point["answer"], selected_point["chunk"]
@@ -220,16 +244,13 @@ def search_code_answers(
             if not result["documents"]:
                 raise CodeKnowledgeError("CODE_SEARCH_RESULT_LIMIT")
     # Recheck visibility after external I/O before returning any accepted evidence.
-    for item in result["documents"]:
+    if result["documents"]:
         with stage("readability"):
-            store.get(
-                base_id=index["knowledge_base_id"],
+            store.recheck_answers(
+                index=index,
                 environment_id=environment_id,
-                source_id=index["source_id"],
-                index_id=index["id"],
-                document_id=item["document_id"],
-                revision_id=item["revision_id"],
                 allowed_paths=allowed_paths,
+                keys=[(item["document_id"], item["revision_id"]) for item in result["documents"]],
             )
     check()
     result["partial_reason"] = "bounded_search" if result["partial"] else None

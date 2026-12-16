@@ -55,7 +55,37 @@ class KnowledgeJobGate:
             raise self._invalid()
         return tools, selected
 
-    def resolve(self, *, job_id: str, actor_id: str) -> KnowledgeJobAccess:  # noqa: C901
+    def _verify_tool_rows(
+        self, job: dict[str, Any], tools: dict[str, Any], selected_tools: tuple[str, ...]
+    ) -> None:
+        slots = ",".join("?" for _ in selected_tools)
+        rows = self.database.execute(
+            "select p.tool_identifier,p.schema_hash,a.schema_hash as agent_schema_hash "
+            "from business_application_publication_mcp_tool p "
+            "join agent_publication_mcp_tool a on a.agent_publication_id=p.agent_publication_id "
+            "and a.tool_identifier=p.tool_identifier and a.server_code=p.server_code "
+            "where p.application_publication_id=? and p.agent_publication_id=? "
+            f"and p.server_code=? and p.tool_identifier in ({slots})",
+            (
+                job["business_application_publication_id"],
+                job["agent_publication_id"],
+                KNOWLEDGE_SERVER,
+                *selected_tools,
+            ),
+        )
+        if len(rows) != len(selected_tools) or {r["tool_identifier"] for r in rows} != set(
+            selected_tools
+        ):
+            raise self._invalid()
+        for row in rows:
+            name = row["tool_identifier"]
+            if (
+                row["schema_hash"] != tools[name]["schema_hash"]
+                or row["agent_schema_hash"] != tools[name]["schema_hash"]
+            ):
+                raise self._invalid()
+
+    def resolve(self, *, job_id: str, actor_id: str) -> KnowledgeJobAccess:
         # 调用者身份必须已由相应 audience 的 Principal 认证；这里不把 actor 字段当凭证。
         job = self.database.execute_one(
             "select j.id,j.internal_user_id,j.session_id,j.agent_publication_id,j.agent_config_hash,"
@@ -171,35 +201,9 @@ class KnowledgeJobGate:
                 )
             ):
                 raise self._invalid()
-        for name, server in expected.items():
-            row = self.database.execute_one(
-                "select p.schema_hash,a.schema_hash as agent_schema_hash "
-                "from business_application_publication_mcp_tool p "
-                "join agent_publication_mcp_tool a on a.agent_publication_id=p.agent_publication_id "
-                "and a.tool_identifier=p.tool_identifier and a.server_code=p.server_code "
-                "where p.application_publication_id=? and p.agent_publication_id=? "
-                "and p.tool_identifier=? and p.server_code=?",
-                (
-                    job["business_application_publication_id"],
-                    job["agent_publication_id"],
-                    name,
-                    server,
-                ),
-            )
-            if (
-                not row
-                or row["schema_hash"] != tools[name]["schema_hash"]
-                or row["agent_schema_hash"] != tools[name]["schema_hash"]
-            ):
-                raise self._invalid()
-        for tool in selected_tools:
-            self.authorization.require(
-                user_id=actor_id,
-                application_id=job["business_application_id"],
-                tool_identifier=tool,
-                stage="knowledge_read",
-            )
+        self._verify_tool_rows(job, tools, selected_tools)
         current = self.authorization.knowledge_access_projection(
+            require_tools=True,
             user_id=actor_id,
             application_id=job["business_application_id"],
             tool_identifiers=selected_tools,

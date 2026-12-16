@@ -27,6 +27,8 @@ from app.modules.model_connection.domain import (
     ANTHROPIC_COMPATIBLE_PROTOCOL,
     ModelRuntimeBinding,
 )
+from app.python_runtime import branch_contract
+from app.python_runtime.source_branches import SourceBranches, combine_accounting
 from app.python_runtime.browser_answer import BrowserAnswer, observe_partial
 from app.python_runtime.error_mapper import (
     append_cli_stderr,
@@ -58,6 +60,7 @@ from app.shared.exceptions import (
 )
 from app.python_runtime.job_sandbox import JobSandbox, JobSandboxManager
 from app.python_runtime.code_source_mount import CodeSourceMount
+from app.python_runtime.code_answer_finalization import CriticalReview
 from app.python_runtime.sdk_event_normalizer import (
     SdkEventNormalizer,
     extract_result_text,
@@ -294,14 +297,43 @@ class ClaudeSdkClient:
         )
         self._run_audit_recorder = run_audit_recorder
         self.last_run_audit = run_audit_recorder.audit
+        knowledge = getattr(self, "_knowledge_bridge", None)
+        if knowledge is not None and hasattr(knowledge, "timings"):
+            run_audit_recorder.audit["usage"]["knowledge_timings"] = knowledge.timings
         prompt = streaming_user_prompt(request.context.user_question)
         assistant_texts: list[str] = []
         parsed_tool_calls: dict[str, dict[str, Any]] = {}
         final_answer = ""
         audit = SdkEventNormalizer()
         run_audit_recorder.response_usage = audit.response_usage
-        self.last_runtime_events = []
+        self.last_runtime_events = audit.events
         self.last_accounting = unavailable_accounting()
+        parallel = None
+        if isinstance(sandbox.source_mount, CodeSourceMount) and knowledge is not None:
+            review = CriticalReview(turn_budget, tool_call_budget, knowledge.deadline)
+            sandbox.source_mount.critical_review = review
+            run_audit_recorder.audit["usage"]["critical_review"] = review.metrics
+            run_audit_recorder.audit["usage"]["branch_decision"] = {"status": "not_enabled"}
+        if branch_contract.SDK_NAME in runtime_context.effective_tool_names:
+            if not isinstance(sandbox.source_mount, CodeSourceMount) or knowledge is None:
+                raise NonRetryableExecutionError(
+                    "Missing source investigation guard",
+                    safe_message="当前源码核验能力不可用",
+                    error_code="code_source_hook_unavailable",
+                )
+            parallel = SourceBranches(
+                mount=sandbox.source_mount,
+                sdk=sdk,
+                binding=binding,
+                turns=turn_budget,
+                budget=tool_call_budget,
+                limits=self.limits,
+                audit=audit,
+                recorder=run_audit_recorder,
+                tool_events=tool_events,
+                deadline=knowledge.deadline,
+            )
+            sandbox.source_mount.parallel = parallel
 
         async def consume() -> None:
             nonlocal final_answer
@@ -316,7 +348,7 @@ class ClaudeSdkClient:
                         continue
                     audit.consume(message)
                     run_audit_recorder.observe_message(message)
-                    self.last_runtime_events = list(audit.events)
+                    self.last_runtime_events = audit.events
                     self.last_accounting = dict(audit.accounting)
                     events = extract_tool_events(message, self.limits, parsed_tool_calls)
                     if sandbox.source_mount is not None:
@@ -367,10 +399,25 @@ class ClaudeSdkClient:
                     "" if request.context.retrieved_context.get("code_source") else str(raw_api_dir)
                 ),
             ):
-                await self._consume_with_cancellation(
-                    consume(),
-                    timeout_seconds=request.context.timeout_seconds,
-                )
+                try:
+                    await self._consume_with_cancellation(
+                        consume(),
+                        timeout_seconds=request.context.timeout_seconds,
+                    )
+                finally:
+                    if parallel is not None:
+                        await parallel.stop()
+                        self.last_accounting = combine_accounting(
+                            audit.accounting, parallel.results
+                        )
+                        usage = run_audit_recorder.audit["usage"]
+                        usage["turn_budget"] = turn_budget.snapshot()
+                        if parallel.results:
+                            usage["branch_accounting"] = list(parallel.results.values())
+                            usage["result"] = self.last_accounting["usage"]
+                            usage["duration_api_ms"] = self.last_accounting["duration_api_ms"]
+                            usage["total_cost_usd"] = self.last_accounting["estimated_cost_usd"]
+                            usage["num_turns"] = self.last_accounting["num_turns"]
             if tool_call_budget.exhausted:
                 raise tool_call_budget.exhaustion_error(tool_events=tool_events)
             turn_budget.raise_if_failed()
@@ -981,8 +1028,20 @@ def build_system_prompt(context: AgentExecutionContext) -> str:
                 "The host binds question to the successful search query used for this analysis. "
                 "If a Stop reminder requests a save, make only that one correction within the original budget, "
                 "then answer the business question even if saving fails; never invent evidence or claim indexing succeeded. "
-                "do not generate a knowledge package or launch another Agent. "
-                "Keep host-verified evidence and answer references in backend records; higher revisions remain hints."
+                "Do not generate a knowledge package or use general Agent/Task delegation. "
+                "提交前必须标注会改变业务结论的未知项 critical=true。收到 CODE_CRITICAL_REVIEW_REQUIRED 时，"
+                "仅针对这些缺口补查一次并 Read 核验，按真实证据重新提交，仍未解决必须保留未知和 partial 或 conflicted。"
+                + (
+                    f"当前允许一次 investigate_source_branches，最多 {branch_contract.branch_limit()} 个分支。"
+                    "取得授权并定位入口后，若有多模块、多个独立条件或成功与失败路径，下一轮只调用并行工具拆分核验。"
+                    "工具反馈出现宿主并行判定时立即判断独立性，不要逐项串行探索已可拆分的方向。"
+                    "仅填已定位的代码符号和核验方向。不要与其他工具同轮使用。简单、依赖上一步或知识已充分时不分派。"
+                    "汇合后必须由你 Read 核心条件并在确定结论中引用本次复核编号。逐项核对分支的证据、条件和例外，有缺口或冲突定向补查，"
+                    "未核实的保留未知，不按多数表决。仅由你保存和答复。"
+                    if branch_contract.SDK_NAME in declared_tools
+                    else ""
+                )
+                + "Keep host-verified evidence and answer references in backend records; higher revisions remain hints."
                 " When a source operation reports a checkout identity/source/scope failure or authentication "
                 "failure, stop retrying svn_update in this Job, do not call Read/Glob/Grep without a grant, "
                 "and report that administrator repair is needed. Use the knowledge directory's environments "

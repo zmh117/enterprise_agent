@@ -32,6 +32,15 @@ MESSAGES = {
     "CODE_ANSWER_INVALID": "答案结构无效，请检查标题、正文、条件和支持状态",
     "CODE_CLAIM_INVALID": "结论结构无效，每条需提供唯一 claim_id、conclusion、conditions 和 evidence_ids",
     "CODE_EVIDENCE_UNVERIFIED": "答案引用了未通过本任务核验的证据，不得编造或复用其他任务证据",
+    "CODE_CRITICAL_REVIEW_REQUIRED": (
+        "尚未保存，源码授权仍需逐次核验。请只针对关键未知项补查一次，定位并 Read 核心条件或例外。"
+        "确认解决后在对应 claim 引用新证据。不能解决时保留原未知项，以 partial 或 conflicted 重新提交。"
+        "不要为入库删改未知项，不要原样重复搜索。"
+    ),
+    "CODE_REVIEW_EVIDENCE_REQUIRED": (
+        "尚未保存。确定答案必须解决关键未知项并引用补查后主 Agent 的 Read 证据。"
+        "若仍有缺口，保留原未知项，以 partial 或 conflicted 提交。"
+    ),
     "CODE_FILE_EVIDENCE_REQUIRED": "每条确定结论至少需要一条本任务实际 Read 的源码证据",
     "CODE_EVIDENCE_SCOPE_MISMATCH": "证据与当前 SVN 版本或授权范围不一致",
     "CODE_ANSWER_IDENTITY_MISMATCH": "答案身份与当前问题、条件或来源不一致",

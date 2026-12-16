@@ -1,8 +1,11 @@
 """本次任务的问题绑定、源码拒绝恢复及保存提醒。"""
 
 import re
+import time
 from typing import Any
 
+from app.modules.agent.domain.runtime import ToolCallBudget
+from app.python_runtime.turn_budget import TurnBudget
 from app.modules.knowledge.domain.code_answers import normalized_question
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
 
@@ -44,6 +47,57 @@ _TERMINAL_ERRORS = frozenset(
         "runtime_cancelled",
     }
 )
+
+
+class CriticalReview:
+    """阻止第一次带关键缺口的保存关闭读取，保留原会话的一次补查机会。"""
+
+    def __init__(self, turns: TurnBudget, tools: ToolCallBudget, deadline: float) -> None:
+        self.turns, self.tools, self.deadline = turns, tools, deadline
+        self.analysis: str | None = None
+        self.proofs: set[str] = set()
+        self.metrics: dict[str, Any] = {"status": "not_needed", "prompted": False, "reads": 0}
+
+    def observe(self, analysis: str, proof: str) -> None:
+        if self.analysis == analysis:
+            self.proofs.add(proof)
+            self.metrics["reads"] = len(self.proofs)
+
+    def check(self, arguments: dict[str, Any], *, can_review: bool) -> None:
+        analysis = arguments["analysis_id"]
+        result = arguments["result"]
+        critical = sum(
+            not isinstance(item, dict) or item.get("critical", True) is not False
+            for item in result.get("unknowns", [])
+        )
+        if self.analysis == analysis:
+            if result["support_status"] == "supported":
+                if critical or not any(
+                    ref in self.proofs
+                    for claim in result.get("claims", [])
+                    for ref in claim.get("evidence_ids", [])
+                ):
+                    self.metrics["status"] = "missing_evidence"
+                    raise CodeKnowledgeError("CODE_REVIEW_EVIDENCE_REQUIRED")
+                self.metrics["status"] = "new_evidence_cited"
+            else:
+                self.metrics["status"] = "unresolved"
+            return
+        if not critical or self.analysis is not None:
+            return
+        self.metrics["critical"] = critical
+        if (
+            not can_review
+            or self.turns.failure
+            or self.turns.charged + 4 > self.turns.maximum
+            or self.tools.maximum - self.tools.attempted < 4
+            or self.deadline - time.monotonic() < 30
+        ):
+            self.metrics["status"] = "no_review_budget" if can_review else "unavailable"
+            return
+        self.analysis = analysis
+        self.metrics.update(status="requested", prompted=True)
+        raise CodeKnowledgeError("CODE_CRITICAL_REVIEW_REQUIRED")
 
 
 class CodeAnswerFinalization:

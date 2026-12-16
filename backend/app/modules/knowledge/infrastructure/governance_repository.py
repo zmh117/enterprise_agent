@@ -83,6 +83,78 @@ class GovernanceStore:  # noqa: PLR0904
             (base_id, excluding),
         )
 
+    def published_bindings(
+        self, base_ids: tuple[str, ...]
+    ) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+        """同一校验阶段只读一次发布关系。未发布和多重启用仍不可用。"""
+        found: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        seen = set()
+        for start in range(0, len(base_ids), 200):
+            batch = base_ids[start : start + 200]
+            slots = ",".join("?" for _ in batch)
+            rows = self.database.execute(
+                f"SELECT v.*,r.id AS rid,r.knowledge_base_id AS base,r.state_revision AS state_rev,"
+                f"r.name AS resource_name,r.code AS resource_code FROM {self.t('retrieval_resource')} r "
+                f"LEFT JOIN {self.t('retrieval_revision')} v ON v.id=r.published_revision_id AND v.resource_id=r.id "
+                f"WHERE r.status='enabled' AND r.knowledge_base_id IN ({slots})",
+                batch,
+            )
+            for row in rows:
+                base = row["base"]
+                if base in seen:
+                    found.pop(base, None)
+                    continue
+                seen.add(base)
+                if row["id"]:
+                    found[base] = (
+                        dict(
+                            id=row["rid"],
+                            knowledge_base_id=base,
+                            name=row["resource_name"],
+                            code=row["resource_code"],
+                            state_revision=row["state_rev"],
+                        ),
+                        row,
+                    )
+        return found
+
+    def code_bindings(
+        self, revision_ids: tuple[str, ...]
+    ) -> dict[str, tuple[dict[str, Any], list[dict[str, Any]]]]:
+        from app.modules.knowledge.infrastructure.code_checkout_store import json_value
+
+        found: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+        for start in range(0, len(revision_ids), 200):
+            batch = revision_ids[start : start + 200]
+            slots = ",".join("?" for _ in batch)
+            rows = self.database.execute(
+                f"SELECT c.*,b.environment_id AS bound_id,e.code AS env_code,e.display_name AS env_name "
+                f"FROM {self.t('code_resource_config')} c LEFT JOIN {self.t('code_resource_environment')} b "
+                "ON c.revision_id=b.revision_id LEFT JOIN platform_environment e ON e.id=b.environment_id "
+                f"AND e.status='enabled' WHERE c.revision_id IN ({slots}) ORDER BY e.code",
+                batch,
+            )
+            for row in rows:
+                key = row["revision_id"]
+                eid, code, name = row.pop("bound_id"), row.pop("env_code"), row.pop("env_name")
+                if key not in found:
+                    found[key] = (
+                        {
+                            **row,
+                            "allowed_paths_json": json_value(row["allowed_paths_json"]),
+                            "environment_ids": [],
+                        },
+                        [],
+                    )
+                config, enabled = found[key]
+                if eid is not None:
+                    config["environment_ids"].append(eid)
+                if code is not None:
+                    enabled.append({"id": eid, "code": code, "name": name})
+        for config, _ in found.values():
+            config["environment_ids"].sort()
+        return found
+
     def resource_by_code(self, code: str) -> dict[str, Any] | None:
         return self.database.execute_one(
             f"select id,knowledge_base_id,status,published_revision_id from {self.t('retrieval_resource')} where code=?",

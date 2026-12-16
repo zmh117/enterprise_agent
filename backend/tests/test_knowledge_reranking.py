@@ -365,3 +365,13 @@ def test_length_grouped_batches_restore_original_document_score_order(monkeypatc
     assert observed == sorted(observed, reverse=True)
     assert result["scores"] == [float(97 + i) for i in range(12)]
     assert result["token_counts"] == sorted(result["token_counts"])
+
+
+def test_mixed_lengths_avoid_padding_without_changing_pairs():
+    inputs = [[i] * n for i, n in enumerate([1024, 981, 420, 415, 99, 95])]
+    batches = list(microbatches(inputs))
+    assert [len(b) for b in batches] == [2, 2, 2]
+    assert [p for batch in batches for p in batch] == inputs
+    assert sum(max(map(len, b)) * len(b) for b in batches) < 4 * 1024
+    short = [[i] * n for i, n in enumerate([72, 65, 35, 20])]
+    assert list(microbatches(short)) == [short]

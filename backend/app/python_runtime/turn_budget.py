@@ -25,12 +25,38 @@ class TurnBudget:
         self.maximum = maximum
         self.exempt_tools = READ_TOOLS.intersection(tools)
         self.sdk_maximum = maximum + (max_tool_calls if self.exempt_tools else 0)
-        self.failure: NonRetryableExecutionError | None = None
+        self._owner = self
+        self._children: list[TurnBudget] = []
+        self._failure: NonRetryableExecutionError | None = None
         self._turns: dict[str, _Turn] = {}
         self._tools: dict[str, str] = {}
         self._current: str | None = None
         self._changed = asyncio.Event()
-        self.charged = 0
+        self._charged = 0
+
+    def fork(self) -> "TurnBudget":
+        # 分流只隔离消息编号和分块，所有计数同步归集至同一个事件循环中的原执行。
+        child = TurnBudget(self.maximum, self.sdk_maximum - self.maximum, tuple(self.exempt_tools))
+        child._owner = self._owner
+        self._owner._children.append(child)
+        return child
+
+    @property
+    def failure(self) -> NonRetryableExecutionError | None:
+        return self._owner._failure
+
+    @failure.setter
+    def failure(self, error: NonRetryableExecutionError) -> None:
+        if self._owner._failure is None:
+            self._owner._failure = error
+
+    @property
+    def charged(self) -> int:
+        return self._owner._charged
+
+    @charged.setter
+    def charged(self, value: int) -> None:
+        self._owner._charged = value
 
     def observe(self, message: Any) -> None:
         if not self.exempt_tools:
@@ -78,7 +104,7 @@ class TurnBudget:
         exempt = turn.identifiable and bool(turn.tools) and turn.tools <= self.exempt_tools
         if not exempt and not turn.charged:
             turn.charged = True
-            self.charged += 1
+            self._owner._charged += 1
         if self.charged > self.maximum and self.failure is None:
             self.failure = DiagnosticLoopExhausted(
                 "Invocation chargeable turn limit exhausted",
@@ -116,12 +142,17 @@ class TurnBudget:
         self.raise_if_failed()
 
     def snapshot(self) -> dict[str, int | str]:
+        turns = [
+            turn
+            for stream in [self._owner, *self._owner._children]
+            for turn in stream._turns.values()
+        ]
         return {
             "policy": "file-reads-exempt-v1",
             "maximum": self.maximum,
             "sdk_maximum": self.sdk_maximum,
-            "observed": len(self._turns),
+            "observed": len(turns),
             "charged": self.charged,
-            "exempt": sum(t.closed and not t.charged for t in self._turns.values()),
-            "pending": sum(not t.closed and not t.charged for t in self._turns.values()),
+            "exempt": sum(t.closed and not t.charged for t in turns),
+            "pending": sum(not t.closed and not t.charged for t in turns),
         }

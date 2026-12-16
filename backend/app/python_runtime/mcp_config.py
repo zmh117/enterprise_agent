@@ -223,6 +223,8 @@ def _code_source_hook_options(
         try:
             if not isinstance(args, dict):
                 raise CodeKnowledgeError("CODE_SOURCE_INPUT_INVALID")
+            if mount.parallel is not None and mount.parallel.active:
+                raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
             hint, duplicate = await mount.investigation_hint(str(name), args)
             if duplicate:
                 return {

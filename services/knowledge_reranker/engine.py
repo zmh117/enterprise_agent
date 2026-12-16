@@ -88,8 +88,12 @@ def microbatches(inputs: list[list[int]]) -> Iterator[list[list[int]]]:
     batch: list[list[int]] = []
     for pair in inputs:
         # Padding 也占用真实计算/内存预算。
-        padded = max([len(pair), *(len(item) for item in batch)]) * (len(batch) + 1)
-        if batch and (len(batch) >= MAX_BATCH_PAIRS or padded > MAX_BATCH_TOKENS):
+        longest = max(map(len, batch), default=0)
+        padded = max(longest, len(pair)) * (len(batch) + 1)
+        # 输入已按长度降序排列。较短的尾部另起一批，避免在每层为大量填充位置做计算。
+        # 短文本差异小时保留合批，减少重复调用模型的开销。
+        split_tail = longest - len(pair) >= 64 and len(pair) * 5 < longest * 4
+        if batch and (len(batch) >= MAX_BATCH_PAIRS or padded > MAX_BATCH_TOKENS or split_tail):
             yield batch
             batch = []
         batch.append(pair)

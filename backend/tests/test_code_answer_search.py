@@ -214,7 +214,11 @@ def application_search(indexing):
     )
     resources = SimpleNamespace(
         resolve=lambda *a: pin,
-        recheck=lambda *a: None,
+        resolve_current=lambda *a: (
+            pin,
+            GovernanceStore(store.db).code_environments(pin.revision_id),
+        ),
+        recheck=lambda *a: GovernanceStore(store.db).code_environments(pin.revision_id),
         store=GovernanceStore(store.db),
         content_for=lambda *a: nullcontext(content),
     )
@@ -371,3 +375,46 @@ def test_code_retrieval_timing_distinguishes_health_and_execution(indexing):
         assert search(indexing)["documents"]
     assert {"embedding", "vector_search", "rerank", "readability"} <= success.stage_ms.keys()
     assert success.stopped_stage is None
+    assert "code_candidates" in success.stage_ms
+    assert success.candidate_count and success.candidate_batches == 1
+    assert missing.candidate_count is None
+
+
+@pytest.mark.parametrize("number", [1, 7, 100])
+def test_candidate_batch_matches_point_validation_with_bounded_sql(indexing, monkeypatch, number):
+    from app.modules.knowledge.application.code_answer_search import _verified_candidates
+
+    publish(indexing, 100)
+    publish(indexing, 101, key="other")
+    store = indexing[1]
+    reader = CodeAnswerReader(store.db)
+    index = store.db.execute_one(f"SELECT * FROM {store.t('vector_index')}")
+    available = list(reversed(list(indexing[4].points.values())))
+    points = [deepcopy(available[n % len(available)]) for n in range(number)]
+    options = dict(index=index, environment_id="code-env-a", allowed_paths=["set_server"])
+    if number > 1:
+        points[1]["payload"]["index_generation_key"] = "stale"
+    original = store.db.execute
+    queries = []
+
+    def record(*args, **kwargs):
+        queries.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store.db, "execute", record)
+    expected = [reader.chunk(point=p, **options) for p in points]
+    first_count = len(queries)
+    queries.clear()
+    assert reader.chunks(points=points, **options) == expected
+    assert len(queries) == 3 and first_count == 3 * number
+    assert (
+        reader.chunks(points=points, **{**options, "allowed_paths": ["invisible"]})
+        == [None] * number
+    )
+    valid = {**points[0], "score": 1.0}
+    with pytest.raises(CodeKnowledgeError, match="CODE_SEARCH_CANDIDATE_INVALID"):
+        _verified_candidates([valid, valid], reader, index, ["set_server"], "code-env-a")
+    forged = deepcopy(valid)
+    forged["payload"]["document_id"] = "tampered"
+    with pytest.raises(CodeKnowledgeError, match="CODE_SEARCH_CANDIDATE_INVALID"):
+        reader.chunks(points=[forged], **options)

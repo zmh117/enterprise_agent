@@ -151,6 +151,12 @@ def test_sdk_mcp_parallel_calls_serialize_before_budget_and_continue_principal(m
                         for result in results
                     )
                     assert "principal" not in json.dumps([r.model_dump() for r in results])
+            assert [t["tool"] for t in client.timings] == ["knowledge_search"] * 3
+            assert client.timings[2]["dispatch_wait_ms"] >= 200
+            assert all(
+                t["remote_ms"] >= 100 and t["elapsed_ms"] >= t["remote_ms"] for t in client.timings
+            )
+            assert "principal" not in json.dumps(client.timings)
             assert remote.peak == 1
             assert [c["query"] for c in remote.calls] == ["0", "1", "2"]
             assert remote.calls[2]["wait"] >= 200
@@ -201,6 +207,8 @@ def test_waiting_search_never_dispatches_after_cancel_or_deadline(stop):
             remote.release.set()
             await client.close()
         assert not client._pending
+        assert client.timings[1]["remote_ms"] is None
+        assert client.timings[1]["dispatch_wait_ms"] >= 0
 
     asyncio.run(run())
 
@@ -219,6 +227,7 @@ def test_failed_call_releases_dispatch_slot_without_retry(status):
                 client.call_tool("knowledge_search", args("second")),
             )
             assert first.is_error and not second.is_error
+            assert all(t["remote_ms"] is not None for t in client.timings)
             assert len(remote.calls) == 2 and remote.peak == 1
             assert "synthetic-private-detail" not in str(first)
             assert first.structured_content["error_code"] == (

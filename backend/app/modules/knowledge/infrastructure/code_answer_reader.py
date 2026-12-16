@@ -112,21 +112,47 @@ class CodeAnswerReader(CodeCheckoutStore):
         revision_id: str,
         allowed_paths: list[str],
     ) -> dict[str, Any]:
-        rows = self.db.execute(
-            self._query() + "AND d.id=? AND d.current_revision_id=?",
-            (
-                base_id,
-                source_id,
-                index_id,
-                self._config_hash(index_id),
-                environment_id,
-                document_id,
-                revision_id,
-            ),
-        )
-        if len(rows) != 1 or not self._visible(rows[0], self._scope(allowed_paths)):
+        key = (document_id, revision_id)
+        result = self._answers(
+            base_id, environment_id, source_id, index_id, [key], allowed_paths
+        ).get(key)
+        if result is None:
             raise CodeKnowledgeError("CODE_ANSWER_UNAVAILABLE")
-        result = dict(rows[0])
+        return result
+
+    def _answers(
+        self,
+        base_id: str,
+        environment_id: str,
+        source_id: str,
+        index_id: str,
+        keys: list[tuple[str, str]],
+        allowed_paths: list[str],
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        if not keys:
+            return {}
+        paths = self._scope(allowed_paths)
+        documents = list(dict.fromkeys(k[0] for k in keys))
+        slots = ",".join("?" for _ in documents)
+        rows = self.db.execute(
+            self._query() + f"AND d.id IN ({slots})",
+            (base_id, source_id, index_id, self._config_hash(index_id), environment_id, *documents),
+        )
+        wanted = set(keys)
+        answers: dict[tuple[str, str], dict[str, Any]] = {}
+        seen = set()
+        for row in rows:
+            key = (row["document_id"], row["revision_id"])
+            if key in seen:
+                answers.pop(key, None)
+                continue
+            seen.add(key)
+            if key in wanted and self._visible(row, paths):
+                answers[key] = self._decode(row)
+        return answers
+
+    @staticmethod
+    def _decode(result: dict[str, Any]) -> dict[str, Any]:
         for key in (
             "conditions_json",
             "visibility_scope_json",
@@ -145,10 +171,49 @@ class CodeAnswerReader(CodeCheckoutStore):
         allowed_paths: list[str],
         environment_id: str,
     ) -> dict[str, Any] | None:
-        received = point.get("payload", {})
-        if not isinstance(received, dict) or not isinstance(received.get("chunk_id"), str):
+        return self.chunks(
+            index=index, points=[point], allowed_paths=allowed_paths, environment_id=environment_id
+        )[0]
+
+    def recheck_answers(
+        self,
+        *,
+        index: dict[str, Any],
+        keys: list[tuple[str, str]],
+        allowed_paths: list[str],
+        environment_id: str,
+    ) -> None:
+        current = self._answers(
+            index["knowledge_base_id"],
+            environment_id,
+            index["source_id"],
+            index["id"],
+            keys,
+            allowed_paths,
+        )
+        if any(key not in current for key in keys):
+            raise CodeKnowledgeError("CODE_ANSWER_UNAVAILABLE")
+
+    def chunks(
+        self,
+        *,
+        index: dict[str, Any],
+        points: list[dict[str, Any]],
+        allowed_paths: list[str],
+        environment_id: str,
+    ) -> list[dict[str, Any] | None]:
+        if not points:
+            return []
+        if len(points) > 100:
             raise CodeKnowledgeError("CODE_SEARCH_CANDIDATE_INVALID")
-        row = self.db.execute_one(
+        ids = []
+        for point in points:
+            received = point.get("payload")
+            if not isinstance(received, dict) or not isinstance(received.get("chunk_id"), str):
+                raise CodeKnowledgeError("CODE_SEARCH_CANDIDATE_INVALID")
+            ids.append(received["chunk_id"])
+        slots = ",".join("?" for _ in ids)
+        rows = self.db.execute(
             "SELECT c.*,s.document_id,s.document_revision_id,s.source_content_hash,r.content_hash,"
             "t.id AS index_task_id,t.claim_version,v.point_id AS registered_point "
             f"FROM {self.t('document_chunk')} c JOIN {self.t('document_chunk_set')} s ON s.id=c.chunk_set_id "
@@ -156,9 +221,34 @@ class CodeAnswerReader(CodeCheckoutStore):
             f"JOIN {self.t('vector_index_item')} v ON v.chunk_id=c.id AND v.index_id=? "
             f"JOIN {self.t('code_index_task')} t ON t.index_id=v.index_id AND t.revision_id=r.id "
             "AND t.action='upsert' AND t.state='succeeded' AND t.ready_at IS NOT NULL "
-            "WHERE c.id=? AND s.profile_hash=? AND v.state='INDEXED' AND v.embedding_text_hash=c.embedding_hash",
-            (index["id"], received["chunk_id"], index["chunk_profile_hash"]),
+            f"WHERE c.id IN ({slots}) AND s.profile_hash=? AND v.state='INDEXED' AND v.embedding_text_hash=c.embedding_hash",
+            (index["id"], *ids, index["chunk_profile_hash"]),
         )
+        by_id = {row["id"]: row for row in rows}
+        if len(by_id) != len(rows):
+            raise CodeKnowledgeError("CODE_SEARCH_CANDIDATE_INVALID")
+        keys = [(row["document_id"], row["document_revision_id"]) for row in rows]
+        answers = self._answers(
+            index["knowledge_base_id"],
+            environment_id,
+            index["source_id"],
+            index["id"],
+            keys,
+            allowed_paths,
+        )
+        return [
+            self._verified(index, point, by_id.get(key), answers)
+            for point, key in zip(points, ids, strict=True)
+        ]
+
+    @staticmethod
+    def _verified(
+        index: dict[str, Any],
+        point: dict[str, Any],
+        row: dict[str, Any] | None,
+        answers: dict[tuple[str, str], dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        received = point["payload"]
         if row is None:
             return None
         if (
@@ -176,20 +266,9 @@ class CodeAnswerReader(CodeCheckoutStore):
             raise CodeKnowledgeError("CODE_SEARCH_CANDIDATE_INVALID")
         if point.get("id") != point_id(index, row) or received != payload(index, row):
             raise CodeKnowledgeError("CODE_SEARCH_CANDIDATE_INVALID")
-        try:
-            answer = self.get(
-                base_id=index["knowledge_base_id"],
-                environment_id=environment_id,
-                source_id=index["source_id"],
-                index_id=index["id"],
-                document_id=row["document_id"],
-                revision_id=row["document_revision_id"],
-                allowed_paths=allowed_paths,
-            )
-        except CodeKnowledgeError as exc:
-            if exc.code == "CODE_ANSWER_UNAVAILABLE":
-                return None  # Membership/current revision may change after vector recall.
-            raise
+        answer = answers.get((row["document_id"], row["document_revision_id"]))
+        if answer is None:
+            return None
         return {
             "answer": answer,
             "ranking_text": row["embedding_text"],

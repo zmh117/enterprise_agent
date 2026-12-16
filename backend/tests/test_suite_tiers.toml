@@ -48,6 +48,8 @@ contract = [
   "test_code_resources.py",
   "test_code_answer_indexing.py",
   "test_code_answer_search.py",
+  "test_code_investigation_benchmark.py",
+  "test_code_parallel_investigation.py",
   "test_code_on_demand_bridge.py",
   "test_code_source_runtime_v2.py",
   "test_code_source_search.py",

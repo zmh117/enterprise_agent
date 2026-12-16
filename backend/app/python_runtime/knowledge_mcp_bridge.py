@@ -25,6 +25,7 @@ from app.shared.knowledge_tool_contracts import KNOWLEDGE_TOOL_CONTRACTS
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
 from app.shared.principal_token_contract import MAX_PRINCIPAL_TOKEN_BYTES
 from app.shared.tool_contract import cli_input_schema, tool_schema_hash
+from app.python_runtime import branch_contract
 from app.python_runtime.file_mcp_bridge import call_tool_result, safe_meta
 from app.shared.knowledge_tool_errors import error_payload, input_issues
 
@@ -73,6 +74,7 @@ class KnowledgeMcpBridge:
         self.source_guard = source_guard
         self._closed = False
         self._lock = asyncio.Lock()
+        self.timings: list[dict[str, Any]] = []
         self._pending: set[asyncio.Task[Any]] = set()
         self._keepalive_task: asyncio.Task[None] | None = None
         self._principal_failure = ""
@@ -187,6 +189,8 @@ class KnowledgeMcpBridge:
                 raise ValueError("Unsupported knowledge protocol")
             result = types.ListToolsResult.model_validate(await self._rpc("tools/list", {}))
             live = {tool.name: tool_schema_hash(tool.input_schema) for tool in result.tools}
+            if branch_contract.NAME in live:
+                raise ValueError("Remote tool conflicts with reserved investigation tool")
             if result.next_cursor is not None or len(live) != len(result.tools):
                 raise ValueError("Invalid knowledge tool directory")
             for name, expected in self.frozen.items():
@@ -230,6 +234,25 @@ class KnowledgeMcpBridge:
             self._principal_failure = "knowledge_principal_refresh_failed"
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+        if name == branch_contract.NAME:
+            batch = getattr(self.source_guard, "parallel", None)
+            if batch is None or not branch_contract.DEPENDENCIES.issubset(self.frozen):
+                return _error("knowledge_job_denied")
+            try:
+                self._check()
+                # 纯本地分支不持有远端派发锁。续期 ping 在调查期间必须继续。
+                result = await self._bounded(batch.dispatch(arguments, self.deadline))
+                return call_tool_result(
+                    content=[
+                        types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))
+                    ],
+                    is_error="error" in result,
+                )
+            except (CodeKnowledgeError, _Stopped):
+                return _error("knowledge_job_denied")
+        return await self._remote_tool(name, arguments)
+
+    async def _remote_tool(self, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
         if name not in self.frozen or name not in KNOWLEDGE_TOOL_CONTRACTS:
             return _error("knowledge_job_denied")
         issues = input_issues(name, arguments)
@@ -239,20 +262,31 @@ class KnowledgeMcpBridge:
         # Host canonicalization must not mutate the SDK/model's input object.
         arguments = dict(arguments)
 
+        timing: dict[str, Any] = {"tool": name, "remote_ms": None, "dispatch_wait_ms": None}
+        self.timings.append(timing)
+
         async def dispatch() -> types.CallToolResult:
             async with self._lock:
                 self._check()
                 if self.source_guard is not None:
                     await self.source_guard.before_mcp(name, arguments)
-                payload = await self._rpc(
-                    "tools/call",
-                    {"name": name, "arguments": arguments},
-                    wait_ms=min(3_600_000, int((time.monotonic() - entered) * 1000)),
-                )
+                started = time.monotonic()
+                timing["dispatch_wait_ms"] = min(3_600_000, int((started - entered) * 1000))
+                try:
+                    payload = await self._rpc(
+                        "tools/call",
+                        {"name": name, "arguments": arguments},
+                        wait_ms=timing["dispatch_wait_ms"],
+                    )
+                finally:
+                    timing["remote_ms"] = round((time.monotonic() - started) * 1000)
                 if "transport_error" in payload:
                     self._source_failed(payload["transport_error"])
                     return _error(payload["transport_error"])
                 result = types.CallToolResult.model_validate(payload)
+                meta = safe_meta(result) or {}
+                if "enterprise-agent/mcp-call-id" in meta:
+                    timing["mcp_call_id"] = meta["enterprise-agent/mcp-call-id"]
                 if result.is_error:
                     safe = error_payload(
                         name, result.structured_content or [c.model_dump() for c in result.content]
@@ -293,6 +327,10 @@ class KnowledgeMcpBridge:
             return _error("knowledge_search_budget_exhausted")
         except Exception:
             return _error("knowledge_mcp_unavailable")
+        finally:
+            timing["elapsed_ms"] = round((time.monotonic() - entered) * 1000)
+            if timing["dispatch_wait_ms"] is None:
+                timing["dispatch_wait_ms"] = timing["elapsed_ms"]
 
     def _source_failed(self, code: str) -> None:
         if self.source_guard is not None:
@@ -317,7 +355,20 @@ class KnowledgeMcpBridge:
 
     def _build_server(self, sdk: Any) -> Any:
         def visible() -> list[types.Tool]:
-            return [
+            derived = []
+            if getattr(
+                self.source_guard, "parallel", None
+            ) is not None and branch_contract.DEPENDENCIES.issubset(self.frozen):
+                derived.append(
+                    types.Tool.model_validate(
+                        {
+                            "name": branch_contract.NAME,
+                            "description": branch_contract.DESCRIPTION,
+                            "inputSchema": branch_contract.SCHEMA,
+                        }
+                    )
+                )
+            return derived + [
                 types.Tool.model_validate(
                     {
                         "name": name,

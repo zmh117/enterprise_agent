@@ -1,5 +1,6 @@
 """Control-plane authorization for original-Job SVN operations and derived answer writes."""
 
+import time
 from typing import Any
 
 from cryptography.fernet import Fernet
@@ -7,7 +8,7 @@ from cryptography.fernet import Fernet
 from app.modules.agent.infrastructure.runtime_pool_store import database_now
 from app.modules.knowledge.application.ports import PrincipalAccess, ReadabilityBridgeGateway
 from app.modules.knowledge.application.resource_service import KnowledgeResourceReader
-from app.modules.knowledge.application.retrieval_budget import knowledge_entry
+from app.modules.knowledge.application.retrieval_budget import current_budget, knowledge_entry
 from app.modules.knowledge.domain.code_answers import (
     CodeAnalysisContext,
     code_authorization_hash,
@@ -183,7 +184,46 @@ class CodeHistoryBridge:
             raise CodeKnowledgeError("CODE_OPERATION_MISMATCH")
         analysis = self.operations.row("code_analysis", operation["analysis_id"])
         context = self._context(access, pin, config, analysis, environment_id)
+        if operation["invocation_id"] != context.invocation_id:
+            raise CodeKnowledgeError("CODE_OPERATION_MISMATCH")
+        if self._wait_for_checkout(context, operation):
+            operation = self.operations.row("code_svn_operation", operation_id)
+            analysis = self.operations.row("code_analysis", analysis["id"])
+            context = self._context(access, pin, config, analysis, environment_id)
         return self._view(context, analysis, config, operation)
+
+    def _wait_for_checkout(self, context: CodeAnalysisContext, operation: dict[str, Any]) -> bool:
+        """仅在控制面线程池短等入场操作。每次单独读状态，不持事务或读取占用。"""
+        budget = current_budget()
+        if (
+            budget is None
+            or self.db.current_unit_of_work is not None
+            or operation["state"] not in {"queued", "running"}
+            or operation["operation_kind"] not in {"info", "update"}
+            or json_value(operation["request_json"]).get("target")
+        ):
+            return False
+        remaining = (utc_time(operation["deadline_at"]) - database_now(self.db)).total_seconds()
+        end = time.monotonic() + min(5.0, remaining - 1, budget.remaining() - 2)
+        waited = False
+        delay = 0.25
+        while end - time.monotonic() >= 0.05:
+            time.sleep(max(0.0, min(delay, end - time.monotonic())))
+            waited = True
+            budget.check()
+            row = self.db.execute_one(
+                f"SELECT o.state FROM {self.operations.t('code_svn_operation')} o "
+                "JOIN agent_runtime_invocation i ON i.invocation_id=o.invocation_id AND i.job_id=o.job_id "
+                "WHERE o.id=? AND o.job_id=? AND o.invocation_id=? AND o.analysis_id=? "
+                "AND i.state='RUNNING' AND i.cancel_requested_at IS NULL AND i.execution_quiesced_at IS NULL",
+                (operation["id"], context.job_id, context.invocation_id, operation["analysis_id"]),
+            )
+            if not row:
+                raise CodeKnowledgeError("CODE_EXECUTION_ENDED")
+            if row["state"] not in {"queued", "running"}:
+                break
+            delay = min(1.0, delay * 2)
+        return waited
 
     def _search_context(
         self,

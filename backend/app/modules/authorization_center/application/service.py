@@ -1120,27 +1120,42 @@ class BusinessAuthorizationService:
         user_id: str,
         application_id: str,
         tool_identifiers: tuple[str, ...],
+        require_tools: bool = False,
     ) -> tuple[dict[str, Any], ...]:
         """当前应用下逐条完整允许记录；目录和检索共享，不能拼接角色。"""
-        if (
-            not tool_identifiers
-            or not self.decide(user_id=user_id, application_id=application_id)["allowed"]
-        ):
+        if not tool_identifiers:
             return ()
-        if not all(
-            self.repository.application_tool_is_effective(application_id, tool)
-            for tool in tool_identifiers
-        ):
+        if require_tools:
+            self.require(user_id=user_id, application_id=application_id, stage="knowledge_read")
+        elif not self.decide(user_id=user_id, application_id=application_id)["allowed"]:
             return ()
+        effective = self.repository.effective_application_tools(application_id, tool_identifiers)
+        accesses = self.repository.business_access_for_user(
+            user_id=user_id, application_id=application_id
+        )
+        for tool in tool_identifiers:
+            if tool not in effective or not any(tool in a["tool_identifiers"] for a in accesses):
+                if require_tools:
+                    # 只在拒绝路径获取原有逐工具审计原因。期间刚恢复授权仍不得使用旧投影。
+                    self.require(
+                        user_id=user_id,
+                        application_id=application_id,
+                        tool_identifier=tool,
+                        stage="knowledge_read",
+                    )
+                    raise PermissionDenied(
+                        "Knowledge authorization changed",
+                        safe_message="知识授权已变化",
+                        error_code="business_application_denied",
+                    )
+                return ()
         return tuple(
             {
                 "access_id": access["id"],
                 "role_id": access["role_id"],
                 "knowledge_base_ids": tuple(access["knowledge_base_ids"]),
             }
-            for access in self.repository.business_access_for_user(
-                user_id=user_id, application_id=application_id
-            )
+            for access in accesses
             if set(tool_identifiers).issubset(access["tool_identifiers"])
             and access["knowledge_base_ids"]
         )

@@ -22,6 +22,7 @@ STAGES = frozenset(
         "vector_check",
         "rerank_check",
         "code_selection",
+        "code_candidates",
     }
 )
 _CURRENT: ContextVar["RetrievalTiming | None"] = ContextVar("knowledge_timing", default=None)
@@ -35,6 +36,8 @@ class RetrievalTiming:
         self.entry_budget_ms = max(0, deadline_ms - int(time.time() * 1000))
         self.budget_after_auth_ms: int | None = None
         self.dispatch_wait_ms = 0
+        self.candidate_count: int | None = None
+        self.candidate_batches: int | None = None
         self.stage_ms: dict[str, float] = {}
         self.stopped_stage: str | None = None
         self.rerank_timing: dict[str, Any] | None = None
@@ -67,6 +70,14 @@ class RetrievalTiming:
             "entry_budget_ms": self.entry_budget_ms,
             "budget_after_auth_ms": self.budget_after_auth_ms,
             "dispatch_wait_ms": self.dispatch_wait_ms,
+            **(
+                {
+                    "candidate_count": self.candidate_count,
+                    "candidate_batches": self.candidate_batches,
+                }
+                if self.candidate_count is not None
+                else {}
+            ),
             "elapsed_ms": round((time.monotonic() - self.started) * 1000, 3),
             "stage_ms": {name: round(value, 3) for name, value in self.stage_ms.items()},
             "stopped_stage": self.stopped_stage,

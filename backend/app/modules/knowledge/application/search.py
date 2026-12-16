@@ -314,10 +314,7 @@ class KnowledgeSearch:
                 if self.access.authenticate(token, "knowledge_search") != access:
                     raise KnowledgeGovernanceError("knowledge_authorization_changed")
             with stage("resource_recheck"):
-                self.resources.recheck(pin)
-                current = selected_environment(
-                    request.environment, self.resources.store.code_environments(pin.revision_id)
-                )
+                current = selected_environment(request.environment, self.resources.recheck(pin))
                 if current["id"] != environment["id"]:
                     raise CodeKnowledgeError("CODE_ENVIRONMENT_MISMATCH")
 

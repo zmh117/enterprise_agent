@@ -48,6 +48,11 @@ class CodeInvestigation:
         self._broad_scopes: deque[str] = deque(maxlen=12)
         self._since_read = 0
 
+    @property
+    def progress_counts(self) -> tuple[int, int, int]:
+        """只基于最近的已核验记录判定进度，不向审计暴露路径和查询。"""
+        return len(self._reads), len({item[0] for item in self._reads}), len(self._queries)
+
     def _ranges(self, path: str) -> list[tuple[int, int, str]]:
         key = digest(path)
         return [(a, b, ref) for name, a, b, ref in reversed(self._reads) if name == key]

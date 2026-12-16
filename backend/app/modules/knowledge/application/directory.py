@@ -68,29 +68,29 @@ class KnowledgeDirectory:
 
     def _catalog(self, access: KnowledgeJobAccess) -> tuple[list[dict[str, Any]], str]:
         items, facts = [], []
-        for base_id in access.knowledge_base_ids:
+        ids = tuple(checked_identifier(i) for i in access.knowledge_base_ids)
+        bindings = self.resources.store.published_bindings(ids)
+        codes = self.resources.store.code_bindings(
+            tuple(v["id"] for _, v in bindings.values() if v["configuration_version"] == 5)
+        )
+        for base_id, (resource, revision) in bindings.items():
             try:
-                pin = self.resources.resolve(base_id)
+                config, enabled = codes.get(revision["id"], (None, []))
+                pin, source_system = self.resources.verify_binding(resource, revision, config)
             except KnowledgeGovernanceError as exc:
                 if exc.error_code not in UNAVAILABLE_RESOURCE_CODES:
                     raise
                 continue
-            resource = self.resources.store.get("retrieval_resource", pin.resource_id)
-            with self.resources.content_for(pin) as content:
-                source = content.records.get("source", pin.source_id)
             item = {
                 "knowledge_base_id": base_id,
                 "code": resource["code"],
                 "name": resource["name"],
                 "status": "AVAILABLE",
-                "source_kind": "code" if source["source_system"] == "svn" else "ones",
+                "source_kind": "code" if source_system == "svn" else "ones",
                 "component_roles": [],
             }
-            if source["source_system"] == "svn":
-                item["environments"] = [
-                    {k: row[k] for k in ("code", "name")}
-                    for row in self.resources.store.code_environments(pin.revision_id)
-                ]
+            if source_system == "svn":
+                item["environments"] = [{k: row[k] for k in ("code", "name")} for row in enabled]
             items.append(item)
             facts.append({"resource": asdict(pin), "view": item})
         items.sort(key=lambda item: item["knowledge_base_id"])

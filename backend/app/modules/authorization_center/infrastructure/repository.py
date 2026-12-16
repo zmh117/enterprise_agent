@@ -656,36 +656,23 @@ class AuthorizationCenterRepository:  # noqa: PLR0904
         return applications
 
     def application_tool_is_effective(self, application_id: str, tool_identifier: str) -> bool:
-        deployment = self.database.execute_one(
-            """
-            select p.snapshot_json
-              from business_application_deployment d
-              join business_application_publication p on p.id = d.publication_id
-             where d.application_id = ? and d.environment = 'local'
-               and d.active = 1
-             order by d.updated_at desc limit 1
-            """,
-            (application_id,),
+        return tool_identifier in self.effective_application_tools(
+            application_id, (tool_identifier,)
         )
-        if deployment is None:
-            return False
-        exact = self.database.execute_one(
-            """
-            select allowlist.tool_identifier
-              from business_application_deployment deployment
-              join business_application_publication_mcp_tool allowlist
-                on allowlist.application_publication_id = deployment.publication_id
-             where deployment.application_id = ?
-               and deployment.environment = 'local'
-               and deployment.active = 1
-               and allowlist.tool_identifier = ?
-             limit 1
-            """,
-            (application_id, tool_identifier),
+
+    def effective_application_tools(self, application_id: str, tools: tuple[str, ...]) -> set[str]:
+        if not tools:
+            return set()
+        slots = ",".join("?" for _ in tools)
+        rows = self.database.execute(
+            "select distinct t.tool_identifier from business_application_deployment d "
+            "join business_application_publication p on p.id=d.publication_id "
+            "join business_application_publication_mcp_tool t on t.application_publication_id=p.id "
+            "where d.application_id=? and d.environment='local' and d.active=1 "
+            f"and t.tool_identifier in ({slots})",
+            (application_id, *tools),
         )
-        if exact is not None:
-            return True
-        return False
+        return {row["tool_identifier"] for row in rows}
 
     def active_application_agent_code(self, application_id: str) -> str:
         row = self.database.execute_one(

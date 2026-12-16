@@ -94,6 +94,7 @@ class KnowledgeResourceReader:
         storage: dict[str, Any] | None,
         *,
         version: int = 4,
+        binding: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         base = content.records.get("knowledge_base", resource["knowledge_base_id"])
         raw_index = content.records.get("vector_index", index_id)
@@ -110,7 +111,8 @@ class KnowledgeResourceReader:
         if index.get("incremental") == 1:
             source = content.records.get("source", index["source_id"])
             code_config = (
-                self.store.code_configuration(revision_id=resource.get("config_revision_id", ""))
+                binding
+                or self.store.code_configuration(revision_id=resource.get("config_revision_id", ""))
                 if version == 5
                 else None
             )
@@ -166,19 +168,39 @@ class KnowledgeResourceReader:
         return values, source, index
 
     def resolve(self, knowledge_base_id: str) -> PinnedKnowledgeResource:
-        checked_identifier(knowledge_base_id)
-        resources = self.store.enabled_resources(knowledge_base_id)
-        if len(resources) != 1 or not resources[0]["published_revision_id"]:
+        return self.resolve_current(knowledge_base_id)[0]
+
+    def resolve_current(self, base_id: str) -> tuple[PinnedKnowledgeResource, list[dict[str, Any]]]:
+        checked_identifier(base_id)
+        binding = self.store.published_bindings((base_id,)).get(base_id)
+        if not binding:
             raise KnowledgeGovernanceError("knowledge_resource_unavailable")
-        resource = resources[0]
-        revision = self.store.get("retrieval_revision", resource["published_revision_id"])
-        config, source, index = self._configuration(
-            {**resource, "config_revision_id": revision["id"]},
-            revision["index_id"],
-            storage=stored_config(revision.get("storage_config_json")),
-            revision_id=revision["id"],
-            version=revision["configuration_version"],
-        )
+        resource, revision = binding
+        config = None
+        enabled: list[dict[str, Any]] = []
+        if revision["configuration_version"] == 5:
+            code = self.store.code_bindings((revision["id"],)).get(revision["id"])
+            if code is None:
+                raise KnowledgeGovernanceError("knowledge_resource_config_unsupported")
+            config, enabled = code
+        return self.verify_binding(resource, revision, config)[0], enabled
+
+    def verify_binding(
+        self, resource: dict[str, Any], revision: dict[str, Any], binding: dict[str, Any] | None
+    ) -> tuple[PinnedKnowledgeResource, str]:
+        knowledge_base_id = resource["knowledge_base_id"]
+        storage = stored_config(revision.get("storage_config_json"))
+        with self.content(
+            storage, base_id=knowledge_base_id, revision_id=revision["id"]
+        ) as content:
+            config, source, index = self._content_configuration(
+                {**resource, "config_revision_id": revision["id"]},
+                revision["index_id"],
+                content,
+                storage,
+                version=revision["configuration_version"],
+                binding=binding,
+            )
         if not revision["published_at"] or any(revision[k] != v for k, v in config.items()):
             raise KnowledgeGovernanceError("knowledge_resource_unavailable")
         digest = fingerprint(
@@ -201,11 +223,13 @@ class KnowledgeResourceReader:
             index["id"],
             index["code"],
             digest,
-        )
+        ), source["source_system"]
 
-    def recheck(self, pinned: PinnedKnowledgeResource) -> None:
-        if self.resolve(pinned.knowledge_base_id) != pinned:
+    def recheck(self, pinned: PinnedKnowledgeResource) -> list[dict[str, Any]]:
+        observed, enabled = self.resolve_current(pinned.knowledge_base_id)
+        if observed != pinned:
             raise KnowledgeGovernanceError("knowledge_resource_changed")
+        return enabled
 
 
 class KnowledgeResourceService(KnowledgeResourceReader, KnowledgeAdministration):
