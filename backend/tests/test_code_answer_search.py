@@ -252,7 +252,22 @@ def test_application_search_receipt_and_full_answer_keep_environment(indexing, s
     from app.shared.knowledge_tool_contracts import KNOWLEDGE_TOOL_CONTRACTS
     from jsonschema import Draft202012Validator
 
-    saved = publish(indexing, 100)
+    workspace, store, executor, _, _ = indexing
+    source_ctx, analysis, answer = prepared(workspace, revision=100)
+    conclusion = (
+        "按 demo_order.material_id = demo_material.id 关联物料。"
+        "demo_material.state 为 2（停用）时禁止发布工单。"
+    )
+    body = (
+        f"{conclusion}\n\n只读排查示例（未执行）\n\n"
+        "```sql\nSELECT m.state FROM demo_order o\n"
+        "JOIN demo_material m ON o.material_id = m.id\n"
+        "WHERE o.id = :order_id AND m.state = 2\n```"
+    )
+    answer["answer"] = body
+    answer["claims"][0]["conclusion"] = conclusion
+    saved = save(workspace[1], source_ctx, analysis, answer)
+    assert executor.execute(task(store, saved["revision_id"])["id"])
     publish(indexing, 100, key="other", environment_id="code-env-b")
     service, ctx, receipts = application_search(indexing)
     arguments = dict(
@@ -287,6 +302,7 @@ def test_application_search_receipt_and_full_answer_keep_environment(indexing, s
     )
     assert result["environment"] == "env-a" and result["environment_id"] == "code-env-a"
     assert [item["document_id"] for item in result["documents"]] == [saved["document_id"]]
+    assert result["documents"][0]["claims"][0]["conclusion"] == conclusion
     audit.complete(
         handle, status="SUCCEEDED", business_response={"code_search": receipt}, duration_ms=1
     )
@@ -303,6 +319,8 @@ def test_application_search_receipt_and_full_answer_keep_environment(indexing, s
         KNOWLEDGE_TOOL_CONTRACTS["knowledge_get_code_answer"].output_schema
     ).validate(full)
     assert full["environment_id"] == "code-env-a"
+    assert full["body_text"] == body
+    assert full["claims"] == answer["claims"]
     with pytest.raises(CodeKnowledgeError, match="CODE_SEARCH_CONTEXT_CHANGED"):
         query.invoke(
             tool="knowledge_get_code_answer",

@@ -52,6 +52,19 @@ def test_business_rules_reach_discovery_and_source_analysis(with_skill, source_b
         )
 
 
+def test_database_evidence_policy_matches_the_published_skill():
+    skill = SkillLoader().freeze_versioned(("code-business-query",))["code-business-query"]
+    for rules in (CODE_ANSWER_PRESENTATION_INSTRUCTIONS, skill["content"]):
+        assert "可主动展示与问题相关、已核验的表名、字段名、枚举值、关联关系和 SQL" in rules
+        assert "内部字段/枚举" not in rules
+        assert "接口返回字段" in rules and "前端变量" in rules
+        assert "占位符" in rules and "排查示例" in rules
+        assert "不自动执行" in rules
+        assert "也不展示程序源码" in rules
+        assert "保存和复用时均保留相关数据依据" in rules
+        assert "脱敏 SQL" in rules
+
+
 @pytest.mark.parametrize(
     "name",
     ["knowledge_search", "knowledge_get_code_answer", "knowledge_save_code_answer"],
@@ -75,6 +88,12 @@ def test_published_tools_carry_the_same_business_presentation_contract(name):
             "2. 勾选「记录为汇总值」，在其下方输入框填写 **完成件数**。\n"
             "3. 执行控件并输入 37；打开汇总页，完成件数显示 37。\n\n"
             "37 是示例输入，不是默认值；配置页上级菜单入口尚未确认。"
+        ),
+        (
+            "| 表名 | 字段名 | 枚举值 |\n|---|---|---|\n| demo_material | state | 2（停用） |\n\n"
+            "只读排查示例（未执行）\n\n"
+            "```sql\nSELECT m.state FROM demo_order o JOIN demo_material m "
+            "ON o.material_id = m.id WHERE o.id = :order_id\n```"
         ),
     ],
 )

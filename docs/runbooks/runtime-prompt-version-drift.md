@@ -1,12 +1,12 @@
 # Worker / Runtime 提示词版本不一致
 
 适用错误：请求期望的 Prompt 模板版本与 Runtime 观测不一致，例如期望
-`agent-system-prompt-v22`，而某个副本仍为旧版本。这证明该次执行的请求和 Runtime
+`agent-system-prompt-v23`，而某个副本仍为旧版本。这证明该次执行的请求和 Runtime
 模板不同；仅凭错误不能判断一定是旧 Worker，因为 `agent_runtime_request_snapshot`
 可能保存了升级前的冻结请求。
 
 当前代码常量见 `backend/app/shared/tool_contract.py` 的 `PROMPT_TEMPLATE_VERSION`，
-现为 `agent-system-prompt-v22`。
+现为 `agent-system-prompt-v23`。
 
 ## 先区分三种版本
 
