@@ -73,6 +73,7 @@ def test_parallel_results_have_separate_proofs_and_one_budget(setup, bad):  # no
 
     async def query(*, prompt, options):
         assert options.tools == list(contract.READS) and not options.mcp_servers
+        assert "交接" in options.system_prompt and "实际生效" in options.system_prompt
         assert options.setting_sources == [] and options.allowed_tools == []
         assert options.model == "synthetic" and options.effort == "high"
         entered.append(options.cwd)
@@ -144,6 +145,7 @@ def test_parallel_results_have_separate_proofs_and_one_budget(setup, bad):  # no
                 response = await client.call_tool(contract.NAME, PLAN)
             assert not response.is_error
             data = json.loads(response.content[0].text)
+            assert "同一业务对象" in data["review"]
             reports = data["branches"]
             assert not remote.calls and not batch.active and not batch.mount.pending
             assert len(set(entered)) == 2 and not any(Path(p).exists() for p in entered)
@@ -637,6 +639,82 @@ def review_fixture(setup):
         support_status="partial", unknowns=[{"critical": True, "reason": "private synthetic gap"}]
     )
     return batch, review, args
+
+
+def test_each_unresolved_outcome_requires_its_own_reviewed_claim(setup):
+    batch, review, args = review_fixture(setup)
+    mount = batch.mount
+    remote = Remote()
+    name = "knowledge_save_code_answer"
+    result = args["result"]
+    result.update(unknowns=[], support_status="supported")
+    outcomes = {"生产结束": None, "生产终止": None}
+    result["coverage"]["outcome_claims"] = outcomes
+
+    async def run():
+        client = bridge(remote, source_guard=mount, timeout=100)
+        try:
+            await client.connect()
+            await primary_read(mount, "cache01")
+            result["claims"][0]["evidence_ids"] = ["cache01_proof"]
+            response = await client.call_tool(name, args)
+            assert response.structured_content["error_code"] == "CODE_CRITICAL_REVIEW_REQUIRED"
+            assert "生产结束" not in str(response) + str(review.metrics)
+            await primary_read(mount, "finish1")
+            await primary_read(mount, "stop001", "src/订单.cpp")
+            result["claims"].append(
+                dict(result["claims"][0], claim_id="finish", evidence_ids=["finish1_proof"])
+            )
+            result["coverage"] = {}
+            response = await client.call_tool(name, args)
+            assert response.structured_content["error_code"] == "CODE_REVIEW_EVIDENCE_REQUIRED"
+            result["coverage"]["outcome_claims"] = {"生产结束": "finish", "生产终止": "rule"}
+            response = await client.call_tool(name, args)
+            assert response.structured_content["error_code"] == "CODE_REVIEW_EVIDENCE_REQUIRED"
+            assert not remote.calls and not mount.closing
+            result["claims"][0]["evidence_ids"].append("stop001_proof")
+            response = await client.call_tool(name, args)
+            assert not response.is_error and len(remote.calls) == 1
+            assert review.metrics["status"] == "new_evidence_cited"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_invalid_or_unresolved_outcome_does_not_drain_reads_before_correction(setup):
+    batch, review, args = review_fixture(setup)
+    review.deadline = time.monotonic() + 5
+    remote = Remote()
+    name = "knowledge_save_code_answer"
+    result = args["result"]
+    result.update(unknowns=[], support_status="supported")
+    outcomes = {"synthetic-private-path": "absent"}
+    result["coverage"]["outcome_claims"] = outcomes
+
+    async def run():
+        client = bridge(remote, source_guard=batch.mount, timeout=100)
+        try:
+            await client.connect()
+            response = await client.call_tool(name, args)
+            assert response.structured_content["error_code"] == "CODE_OUTCOME_CLAIM_INVALID"
+            assert "synthetic-private-path" not in str(response) + str(review.metrics)
+            outcomes["synthetic-private-path"] = None
+            response = await client.call_tool(name, args)
+            assert response.structured_content["error_code"] == "CODE_CRITICAL_DEPENDENCY_UNKNOWN"
+            assert not remote.calls and not batch.mount.closing
+            assert review.metrics["status"] == "no_review_budget" and not review.metrics["prompted"]
+            result["coverage"] = {}
+            response = await client.call_tool(name, args)
+            assert response.structured_content["error_code"] == "CODE_REVIEW_EVIDENCE_REQUIRED"
+            result["coverage"]["outcome_claims"] = outcomes
+            result["support_status"] = "partial"
+            response = await client.call_tool(name, args)
+            assert not response.is_error and len(remote.calls) == 1
+        finally:
+            await client.close()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("outcome", ["supported", "partial", "conflicted"])

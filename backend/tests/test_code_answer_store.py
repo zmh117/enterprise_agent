@@ -176,6 +176,40 @@ def test_partial_does_not_create_shared_document(workspace):
         save(store, ctx, analysis, changed)
 
 
+def test_cache_handoff_cannot_prove_database_commit(workspace):
+    _, store, _, _ = workspace
+    ctx, analysis, result = prepared(workspace)
+    result["answer"] = "只确认结束请求写入缓存，尚未核实后台进程提交工单状态。"
+    result["claims"][0].update(claim_id="handoff", conclusion="已写入缓存")
+    result["coverage"]["outcome_claims"] = {"受理": "handoff", "工单状态落库": None}
+    result["unknowns"] = [{"critical": False, "reason": "后台提交未核实"}]
+    with pytest.raises(CodeKnowledgeError, match="CODE_CRITICAL_DEPENDENCY_UNKNOWN"):
+        save(store, ctx, analysis, result)
+    result["support_status"] = "partial"
+    result["unknowns"][0]["critical"] = True
+    saved = save(store, ctx, analysis, result)
+    assert saved["index_state"] == "not_applicable"
+    assert store.db.execute(f"SELECT * FROM {store.t('document')}") == []
+    assert store.db.execute(f"SELECT * FROM {store.t('code_index_task')}") == []
+
+
+@pytest.mark.parametrize(
+    "outcomes", [{}, [], None, {"": "release"}, {"状态生效": ["release"]}, {"状态生效": "absent"}]
+)
+def test_invalid_outcome_claim_references_are_rejected(outcomes):
+    result = dict(
+        title="合成结果",
+        answer="待核验",
+        conditions={},
+        claims=[{"claim_id": "release"}],
+        coverage={"outcome_claims": outcomes},
+        unknowns=[],
+        support_status="supported",
+    )
+    with pytest.raises(CodeKnowledgeError, match="CODE_OUTCOME_CLAIM_INVALID"):
+        CodeAnswerStore._result(result)
+
+
 @pytest.mark.parametrize(
     "mutation", ["unread", "wrong_revision", "outside_scope", "unvalidated", "critical_unknown"]
 )

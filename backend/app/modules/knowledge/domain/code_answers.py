@@ -52,6 +52,27 @@ def normalized_question(value: Any) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFC", value)).strip()
 
 
+def outcome_claims(result: dict[str, Any]) -> dict[str, str | None]:
+    """校验已声明的业务结果与结论的关联。空值表示该路径的生效点尚未核实。"""
+    coverage = result["coverage"]
+    if "outcome_claims" not in coverage:
+        return {}
+    outcomes = coverage["outcome_claims"]
+    if not isinstance(outcomes, dict) or not 1 <= len(outcomes) <= 100:
+        raise CodeKnowledgeError("CODE_OUTCOME_CLAIM_INVALID")
+    claim_ids = {
+        claim["claim_id"]
+        for claim in result["claims"]
+        if isinstance(claim, dict) and isinstance(claim.get("claim_id"), str)
+    }
+    for name, ref in outcomes.items():
+        if not isinstance(name, str) or not name.strip() or len(name) > 200:
+            raise CodeKnowledgeError("CODE_OUTCOME_CLAIM_INVALID")
+        if ref is not None and (not isinstance(ref, str) or not ref or ref not in claim_ids):
+            raise CodeKnowledgeError("CODE_OUTCOME_CLAIM_INVALID")
+    return outcomes
+
+
 def bounded_json(value: Any, *, expected: type, limit: int = 64 * 1024) -> Any:
     if not isinstance(value, expected):
         raise CodeKnowledgeError("CODE_PAYLOAD_INVALID")

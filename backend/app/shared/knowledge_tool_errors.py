@@ -34,12 +34,13 @@ MESSAGES = {
     "CODE_EVIDENCE_UNVERIFIED": "答案引用了未通过本任务核验的证据，不得编造或复用其他任务证据",
     "CODE_CRITICAL_REVIEW_REQUIRED": (
         "尚未保存，源码授权仍需逐次核验。请只针对关键未知项补查一次，定位并 Read 核心条件或例外。"
-        "确认解决后在对应 claim 引用新证据。不能解决时保留原未知项，以 partial 或 conflicted 重新提交。"
+        "涉及交接时核实接收方和最终生效点。保留 outcome_claims 的结果名称，在对应 claim 引用新证据。"
+        "不能解决时保留原未知项，以 partial 或 conflicted 重新提交。"
         "不要为入库删改未知项，不要原样重复搜索。"
     ),
     "CODE_REVIEW_EVIDENCE_REQUIRED": (
         "尚未保存。确定答案必须解决关键未知项并引用补查后主 Agent 的 Read 证据。"
-        "若仍有缺口，保留原未知项，以 partial 或 conflicted 提交。"
+        "原先未核实的每项结果均须关联引用新证据的结论。若仍有缺口，保留原未知项，以 partial 或 conflicted 提交。"
     ),
     "CODE_FILE_EVIDENCE_REQUIRED": "每条确定结论至少需要一条本任务实际 Read 的源码证据",
     "CODE_EVIDENCE_SCOPE_MISMATCH": "证据与当前 SVN 版本或授权范围不一致",

@@ -971,6 +971,7 @@ def build_system_prompt(context: AgentExecutionContext) -> str:
     retrieved_context = json.dumps(context.retrieved_context, ensure_ascii=False, default=str)
     declared_tools = list(context.effective_tool_names)
     code_job = bool(context.retrieved_context.get("code_source"))
+    knowledge_tools = any(name.startswith("mcp__knowledge_mcp__") for name in declared_tools)
     file_job = any(name in {"Read", "Glob", "Grep", "Edit", "Write"} for name in declared_tools)
     commit_tool = "mcp__file_service__file_create_commit_intent"
     selector_tool = "mcp__file_service__select_sandbox_output"
@@ -1008,7 +1009,8 @@ def build_system_prompt(context: AgentExecutionContext) -> str:
                 "直接按 offset、limit 读相关窗口，相邻命中已合并。将独立 Read 或不同范围的 Grep 在一条响应中发起 2 到 4 个，"
                 "按 Read 调用标识匹配证据。无需在同一文件逐词重搜。有依赖时顺序查，偏斜、截断或遗漏时分别补查。"
                 "默认 Grep 返回 40 条，Read 读取 120 行。按需扩读完整条件、调用方和例外。已有证据 ID 仅证明该范围被核验，不能替代业务判断。"
-                "每次取得证据后按原问题检查缺口。如果证据充分就保存并回答，存在重要缺口或矛盾则继续查证。"
+                "每次取得证据后按原问题检查缺口。涉及最终效果时，核对交接两端处理的是同一业务对象，Read 核实真正的成功条件及失败路径。"
+                "如果证据充分就保存并回答，存在重要缺口或矛盾则继续查证。"
                 "不要为了减少调用而放弃必要核查，也不要沿着无关符号扩散。 "
                 "Use Grep on an authorized source directory or file; glob narrows filenames (*, **, ?, [] and one bounded extension brace group); type supports cpp/c/vue/js/ts/json/xml/java/py/cs/sql. "
                 "Use output_mode=content for original paths, line numbers and up to 5 context lines (-A/-B/-C); "
@@ -1049,13 +1051,10 @@ def build_system_prompt(context: AgentExecutionContext) -> str:
                 if code_job
                 else ""
             ),
-            CODE_ANSWER_PRESENTATION_INSTRUCTIONS if code_job else "",
+            # Knowledge tool instructions already include the code answer policy.
+            CODE_ANSWER_PRESENTATION_INSTRUCTIONS if code_job and not knowledge_tools else "",
             FINAL_RESPONSE_RELEVANCE_INSTRUCTIONS,
-            (
-                KNOWLEDGE_USAGE_INSTRUCTIONS
-                if any(name.startswith("mcp__knowledge_mcp__") for name in declared_tools)
-                else ""
-            ),
+            KNOWLEDGE_USAGE_INSTRUCTIONS if knowledge_tools else "",
             (
                 f"Current callable tools for Prompt template {context.prompt_template_version} "
                 f"(contract {context.prompt_contract_hash}):\n" + _numbered(declared_tools)

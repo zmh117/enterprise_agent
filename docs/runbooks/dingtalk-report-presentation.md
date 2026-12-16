@@ -1,7 +1,7 @@
 # 钉钉报告排版与分片恢复
 
 本说明记录钉钉报告分片与呈现方案。当前 Prompt 模板为
-`agent-system-prompt-v23`，以 `backend/app/shared/tool_contract.py` 和对应 Runtime
+`agent-system-prompt-v24`，以 `backend/app/shared/tool_contract.py` 和对应 Runtime
 代码为准。版本不一致时参见[Worker / Runtime 版本核对](runtime-prompt-version-drift.md)。
 真实模型遵循情况和钉钉客户端显示效果需在部署后验收。
 
@@ -70,6 +70,6 @@ Provider 已收件但成功记录尚未落库时，仍受原有至少一次投�
 Runtime 协议回归。这些测试不证明真实模型必然遵循，也不证明客户端排版已经验收。
 
 部署后用新请求检查短回复、长明细、完整清单和文件报告；核对 Worker 请求与 Runtime 观测
-版本与本次发布一致（当前应为 `agent-system-prompt-v23`），并在真实钉钉客户端确认小标题、
+版本与本次发布一致（当前应为 `agent-system-prompt-v24`），并在真实钉钉客户端确认小标题、
 分行、图标和连续分片。无需为此读取或输出生产凭据、原始业务消息。未完成项见
 [验收欠账](../acceptance-backlog.md)。

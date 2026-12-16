@@ -9,6 +9,7 @@ from app.modules.knowledge.domain.code_answers import (
     answer_identity,
     bounded_json,
     normalized_question,
+    outcome_claims,
     path_in_scope,
     utc_time,
 )
@@ -134,8 +135,10 @@ class CodeAnswerStore(CodeAnalysisStore):
             bounded_json(result[key], expected=kind)
         if len(result["claims"]) > 100 or len(result["unknowns"]) > 100:
             raise CodeKnowledgeError("CODE_ANSWER_INVALID")
+        outcomes = outcome_claims(result)
         if result["support_status"] == "supported" and (
             not result["claims"]
+            or None in outcomes.values()
             or any(not isinstance(v, dict) or v.get("critical", True) for v in result["unknowns"])
         ):
             raise CodeKnowledgeError("CODE_CRITICAL_DEPENDENCY_UNKNOWN")

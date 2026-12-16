@@ -6,7 +6,7 @@ from typing import Any
 
 from app.modules.agent.domain.runtime import ToolCallBudget
 from app.python_runtime.turn_budget import TurnBudget
-from app.modules.knowledge.domain.code_answers import normalized_question
+from app.modules.knowledge.domain.code_answers import normalized_question, outcome_claims
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
 
 _Scope = tuple[str, str, str, str, int]
@@ -56,6 +56,7 @@ class CriticalReview:
         self.turns, self.tools, self.deadline = turns, tools, deadline
         self.analysis: str | None = None
         self.proofs: set[str] = set()
+        self.missing_outcomes: set[str] = set()
         self.metrics: dict[str, Any] = {"status": "not_needed", "prompted": False, "reads": 0}
 
     def observe(self, analysis: str, proof: str) -> None:
@@ -66,16 +67,25 @@ class CriticalReview:
     def check(self, arguments: dict[str, Any], *, can_review: bool) -> None:
         analysis = arguments["analysis_id"]
         result = arguments["result"]
+        outcomes = outcome_claims(result)
+        missing = {name for name, ref in outcomes.items() if ref is None}
         critical = sum(
             not isinstance(item, dict) or item.get("critical", True) is not False
             for item in result.get("unknowns", [])
         )
+        # 同一个缺口也可能列在 unknowns 中。即使漏标，也不能忽略尚未核实的结果。
+        critical = max(critical, len(missing))
         if self.analysis == analysis:
             if result["support_status"] == "supported":
-                if critical or not any(
-                    ref in self.proofs
-                    for claim in result.get("claims", [])
-                    for ref in claim.get("evidence_ids", [])
+                reviewed = {
+                    claim["claim_id"]
+                    for claim in result["claims"]
+                    if self.proofs.intersection(claim["evidence_ids"])
+                }
+                if (
+                    critical
+                    or not reviewed
+                    or any(outcomes.get(name) not in reviewed for name in self.missing_outcomes)
                 ):
                     self.metrics["status"] = "missing_evidence"
                     raise CodeKnowledgeError("CODE_REVIEW_EVIDENCE_REQUIRED")
@@ -86,6 +96,9 @@ class CriticalReview:
         if not critical or self.analysis is not None:
             return
         self.metrics["critical"] = critical
+        # 即使预算不足以发起补查，也不能在纠正保存参数时删除已声明的缺口。
+        self.analysis = analysis
+        self.missing_outcomes = missing
         if (
             not can_review
             or self.turns.failure
@@ -94,8 +107,9 @@ class CriticalReview:
             or self.deadline - time.monotonic() < 30
         ):
             self.metrics["status"] = "no_review_budget" if can_review else "unavailable"
+            if missing and result["support_status"] == "supported":
+                raise CodeKnowledgeError("CODE_CRITICAL_DEPENDENCY_UNKNOWN")
             return
-        self.analysis = analysis
         self.metrics.update(status="requested", prompted=True)
         raise CodeKnowledgeError("CODE_CRITICAL_REVIEW_REQUIRED")
 
@@ -247,6 +261,7 @@ class CodeAnswerFinalization:
             "reason": (
                 "本次源码分析尚无成功的结果保存回执。请在原任务剩余预算内调用一次 "
                 "knowledge_save_code_answer，然后给出业务回答。question 由宿主绑定成功检索；"
+                "涉及最终效果时保留执行过程，按路径填写 coverage.outcome_claims，未证实的结果填 null，不把受理写成完成。"
                 "只使用本次实际取得的证据，关键证据不足或矛盾时保存 partial/conflicted，"
                 "不能为入库改成 supported。若之前的保存因传输故障结果不明，保持原 "
                 "request_key 和完整内容；参数错误仅按实际证据纠正。"

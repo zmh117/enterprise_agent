@@ -258,14 +258,19 @@ def test_application_search_receipt_and_full_answer_keep_environment(indexing, s
         "按 demo_order.material_id = demo_material.id 关联物料。"
         "demo_material.state 为 2（停用）时禁止发布工单。"
     )
+    handoff = "校验通过后按工单号将发布请求写入缓存，此时仅确认受理。"
+    commit = "后台进程按工单号取出请求并写入工单表。事务提交成功后发布生效，回滚时保留原状态。"
     body = (
-        f"{conclusion}\n\n只读排查示例（未执行）\n\n"
+        f"{conclusion}\n\n{handoff}{commit}\n\n只读排查示例（未执行）\n\n"
         "```sql\nSELECT m.state FROM demo_order o\n"
         "JOIN demo_material m ON o.material_id = m.id\n"
         "WHERE o.id = :order_id AND m.state = 2\n```"
     )
     answer["answer"] = body
     answer["claims"][0]["conclusion"] = conclusion
+    for claim_id, text in (("handoff", handoff), ("commit", commit)):
+        answer["claims"].append(dict(answer["claims"][0], claim_id=claim_id, conclusion=text))
+    answer["coverage"]["outcome_claims"] = {"发布生效": "commit"}
     saved = save(workspace[1], source_ctx, analysis, answer)
     assert executor.execute(task(store, saved["revision_id"])["id"])
     publish(indexing, 100, key="other", environment_id="code-env-b")
@@ -303,6 +308,7 @@ def test_application_search_receipt_and_full_answer_keep_environment(indexing, s
     assert result["environment"] == "env-a" and result["environment_id"] == "code-env-a"
     assert [item["document_id"] for item in result["documents"]] == [saved["document_id"]]
     assert result["documents"][0]["claims"][0]["conclusion"] == conclusion
+    assert result["documents"][0]["coverage"]["outcome_claims"] == {"发布生效": "commit"}
     audit.complete(
         handle, status="SUCCEEDED", business_response={"code_search": receipt}, duration_ms=1
     )
@@ -321,6 +327,7 @@ def test_application_search_receipt_and_full_answer_keep_environment(indexing, s
     assert full["environment_id"] == "code-env-a"
     assert full["body_text"] == body
     assert full["claims"] == answer["claims"]
+    assert full["coverage"] == answer["coverage"]
     with pytest.raises(CodeKnowledgeError, match="CODE_SEARCH_CONTEXT_CHANGED"):
         query.invoke(
             tool="knowledge_get_code_answer",

@@ -31,7 +31,7 @@ def test_business_rules_reach_discovery_and_source_analysis(with_skill, source_b
         effective_tool_names=("mcp__knowledge_mcp__knowledge_search",),
     )
     prompt = build_system_prompt(context)
-    assert CODE_ANSWER_PRESENTATION_INSTRUCTIONS in prompt
+    assert prompt.count(CODE_ANSWER_PRESENTATION_INSTRUCTIONS) == 1
     assert "Cite actually used answers as code-answer:" not in prompt
     assert "证据位置与未知项" not in prompt
     assert "旧知识答案也须重述为业务解释" in prompt
@@ -63,6 +63,17 @@ def test_database_evidence_policy_matches_the_published_skill():
         assert "也不展示程序源码" in rules
         assert "保存和复用时均保留相关数据依据" in rules
         assert "脱敏 SQL" in rules
+
+
+def test_effects_must_be_traced_and_preserved_across_reuse():
+    frozen = SkillLoader().freeze_versioned(("code-business-query",))
+    for rules in (CODE_ANSWER_PRESENTATION_INSTRUCTIONS, frozen["code-business-query"]["content"]):
+        assert "执行过程" in rules and "后台进程" in rules
+        assert "只核实写入缓存" in rules and "不能断言已落库" in rules
+        assert "提交成功" in rules and "回滚" in rules
+        assert "coverage.outcome_claims" in rules and "claim_id" in rules
+        assert "null" in rules and "critical=true" in rules
+        assert "旧答案" in rules and "系统更新状态" in rules
 
 
 @pytest.mark.parametrize(

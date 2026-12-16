@@ -13,7 +13,11 @@ knowledge-mcp 与前端。Windows/Linux 宿主、真实跨版本变化与并发�
 
 完整答案注明适用条件和版本。每次有效问答由结果收尾写入私有 `code_qa_record`；仅完整核验的知识结论进入共享文档和增量索引，命中缓存不会重复分块或 Embedding。当前 Job 读取源码后可保存受支持答案，原 Job 负责回答，不再运行预提取 Agent。
 
-默认回复使用业务语言，说明结论、触发条件、操作影响和必要的待确认项，保留环境、SVN 版本与适用业务端。涉及取值、业务判断或排查时，可主动展示已核验且获准披露的表名、字段名、枚举值、关联关系和 SQL。说明取值顺序和回退条件。仅核实前端变量或接口返回字段时，明确说明尚未确认数据库映射。枚举含义和现场根因仍须有证据。
+默认回复使用业务语言，说明结论、触发条件、相关执行过程、操作影响和必要的待确认项，保留环境、SVN 版本与适用业务端。涉及取值、业务判断或排查时，可主动展示已核验且获准披露的表名、字段名、枚举值、关联关系和 SQL。说明取值顺序和回退条件。仅核实前端变量或接口返回字段时，明确说明尚未确认数据库映射。枚举含义和现场根因仍须有证据。
+
+状态变化和数据更新按实际路径核对。例如某系统将工单结束请求写入缓存，再由后台进程提交数据库更新。回答要区分结束步已完成、请求已受理和数据库状态已生效，说明进程如何取到同一工单、提交条件、失败影响及后续联动顺序。只查到缓存写入时，说明下游尚未核实。同步直写按实际事务解释，不能套用此示例。
+
+首次保存和复用时都保留这些执行事实。对需要确认的结果，`result.coverage.outcome_claims` 将结果名称关联到同一答案中的结论编号。例如 `{"正常结束":"finish","终止":null}` 表示正常结束关联到 `finish`，终止路径仍需核实，只能保存部分或冲突报告。宿主检查已声明的关联和实际读取记录，仍需由模型核对所有相关路径及证据含义。旧答案如果只笼统说明“更新状态”，应针对当前问题补查或限定结论。完整证据已足够时可直接复用。
 
 系统实际使用的 SQL 可单独列出，现场参数换为占位符。根据已核验的映射另写的只读查询要标明“排查示例”。展示或复用 SQL 不会授予执行权限，实际查询仍受数据库授权、表结构和只读策略约束。即使要求技术分析也不展示程序源码，包括拼接 SQL 的程序片段。普通回复省略路径、行号、工具回执和保存过程。
 
@@ -25,7 +29,7 @@ knowledge-mcp 与前端。Windows/Linux 宿主、真实跨版本变化与并发�
 
 业务答案正文与详细证据分开保存。模型只对实际采用且本次成功读取/保存的答案，在回复末尾逐条附 `<!-- code-answer:<document_id>@<revision_id> -->` 内部标记；结果收尾核验同任务、环境、来源与版本后写入私有问答的结构化引用，在会话、报告、Job 结果和投递前移除标记。标记本身不授权、不证明答案有效，无 ID 时不得编造；已有源码证据记录保留路径、行号和校验信息，不为追溯额外保存源码全文。
 
-本回答约束使用 Prompt v23，新增已核验数据库信息和 SQL 的展示与复用规则。更新 API、Agent Worker、Job Dispatcher、Channel Dispatcher、Webhook Worker、knowledge-mcp 与两个 Runtime，使 Prompt 版本及工具说明一致。`code-business-query` 内容冻结在 Agent Publication 中，需保存新草稿并发布 Agent，再由业务应用更新绑定并重新发布，以新 Job 验证。修改 Skill 文件不会覆盖既有发布或历史任务。此次调整不需要数据库迁移或重建知识索引。版本核对见 [runtime-prompt-version-drift](../runbooks/runtime-prompt-version-drift.md)，待验证项目见 [验收欠账](../acceptance-backlog.md)。
+本回答约束使用 Prompt v24，要求核验业务执行过程和最终结果，保留已核验的数据依据。更新 API、Agent Worker、Job Dispatcher、Channel Dispatcher、Webhook Worker、knowledge-mcp 与两个 Runtime，使 Prompt 版本及工具说明一致。`code-business-query` 内容冻结在 Agent Publication 中，需保存新草稿并发布 Agent，再由业务应用更新绑定并重新发布，以新 Job 验证。修改 Skill 文件不会覆盖既有发布或历史任务。此次调整不需要数据库迁移或重建知识索引。版本核对见 [runtime-prompt-version-drift](../runbooks/runtime-prompt-version-drift.md)，待验证项目见 [验收欠账](../acceptance-backlog.md)。
 
 同版本纠错先读取完整原答案，再用它的 `question_text` 重新 exact 检索，并以这次检索申请源码授权。保存时沿用原问题和身份条件，带实际读取的 `expected_current_revision_id`；新的用户纠错说明不能直接替代原问题身份。已准入的分析不能中途换题，冲突时不要移除 CAS 字段后另建文档冒充纠错。真正不同的业务条件应作为独立问题记录，并明确原答案是否仍适用。
 
@@ -203,7 +207,7 @@ Runtime 在知识 MCP 会话空闲期间每 30 秒发送受控 ping，复用原 
 
 本次无需数据库迁移或重建 Qdrant。需协调更新 API/agent-worker（标准结果记录代码的部署消费者）、knowledge-mcp（保存调用关联摘要）和两个 Python Runtime；如更新发布绑定的 Skill，应重新发布并使用新 Job。旧失败任务不可直接把聊天文本标记为 supported，应在原环境与指定 SVN 版本重新检索、取得读取占用、核验证据并保存，再核对索引任务及知识检索结果。部署与真实模型验收不能由本地合成测试代替。
 
-当前模板为 `agent-system-prompt-v23`。Worker 请求与 Runtime 观察必须一起更新。只重启旧镜像不会带入修复。旧 Job 的冻结请求不改写，使用新 Job 验收。版本核对见 [runtime-prompt-version-drift](../runbooks/runtime-prompt-version-drift.md)。
+当前模板为 `agent-system-prompt-v24`。Worker 请求与 Runtime 观察必须一起更新。只重启旧镜像不会带入修复。旧 Job 的冻结请求不改写，使用新 Job 验收。版本核对见 [runtime-prompt-version-drift](../runbooks/runtime-prompt-version-drift.md)。
 
 
 ### 大工程检出与失败目录复用

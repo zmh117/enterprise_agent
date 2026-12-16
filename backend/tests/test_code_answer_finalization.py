@@ -319,6 +319,7 @@ def test_real_sdk_stop_hook_is_once_and_respects_budget_and_save_state(tmp_path,
         assert (first.get("decision") == "block") == (blocked is None)
         assert asyncio.run(stop(event, None, None)) == {}
         if blocked is None:
+            assert "coverage.outcome_claims" in first["reason"]
             assert _code_save_fallback(sandbox, None, budget_failed=True) == "已核验的业务回答"
             cancelled = threading.Event()
             cancelled.set()
