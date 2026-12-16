@@ -259,9 +259,13 @@ class JobSandbox:
         # Only normalize this Job's alias; ordinary sandbox authorization follows.
         field = "path" if tool_name in {"Glob", "Grep"} else "file_path"
         path = value.get(field)
-        alias = str(self.path.resolve(strict=True)) + "/source/"
-        if self.source_mount is not None and isinstance(path, str) and path.startswith(alias):
-            return {**value, field: "source/" + path[len(alias) :]}
+        alias = str(self.path.resolve(strict=True)) + "/source"
+        if (
+            self.source_mount is not None
+            and isinstance(path, str)
+            and (path == alias or path.startswith(alias + "/"))
+        ):
+            return {**value, field: "source" + path[len(alias) :]}
         return value
 
     def _authorize_write(self, tool_name: str, target: Path, value: Mapping[str, object]) -> None:

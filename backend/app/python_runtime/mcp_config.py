@@ -51,6 +51,7 @@ from app.python_runtime.file_transfer import (
 from app.python_runtime.job_sandbox import (
     JobSandbox,
     ALLOWED_FILE_TOOLS,
+    ALLOWED_TOP_LEVEL,
     FILE_TOOL_NAMES,
     JobSandboxError,
     JobSandboxManager,
@@ -319,9 +320,32 @@ async def _source_file_input(
     args = sandbox.normalize_source_alias(name, args)
     if mount.owns_path(args.get(field)):
         return await mount.before_native(name, args, call_id)
+    if name in {"Glob", "Grep"} and _missing_search_directory(sandbox, args.get(field)):
+        if mount.closing or mount.answers.unavailable:
+            raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
+        if mount.grant is None:
+            raise CodeKnowledgeError("CODE_READ_GRANT_REQUIRED")
+        raise CodeKnowledgeError("CODE_SOURCE_DIRECTORY_REQUIRED")
     updated = sandbox.authorize_tool(name, args)
     sandbox_calls.add(call_id)
     return updated
+
+
+def _missing_search_directory(sandbox: JobSandbox, path: object) -> bool:
+    """SDK 可将相对路径拼到 cwd。只调整拒绝说明，不猜测实际目录。"""
+    if path is None:
+        return True
+    if not isinstance(path, str):
+        return False
+    root = str(sandbox.path)
+    if path in ("", ".", "./", root):
+        return True
+    relative = path.removeprefix(root + "/")
+    return (
+        not relative.startswith(("/", "."))
+        and ".." not in relative.split("/")
+        and relative.split("/", 1)[0] not in ALLOWED_TOP_LEVEL
+    )
 
 
 async def _source_post_tool(

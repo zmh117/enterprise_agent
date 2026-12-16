@@ -409,6 +409,8 @@ class ClaudeSdkClient:
                 safe_message="Claude 运行结束，但没有生成最终回答",
                 tool_events=tool_events,
             )
+        if isinstance(sandbox.source_mount, CodeSourceMount):
+            final_answer = sandbox.source_mount.answers.qualify(final_answer)
         self.last_run_audit = self.finalize_run_audit(
             status="SUCCEEDED",
             final_answer=final_answer,
@@ -949,12 +951,15 @@ def build_system_prompt(context: AgentExecutionContext) -> str:
                 "Pass the same environment to every code search, full-answer read, SVN operation and save. Never reuse another environment's answer or receipt. "
                 "First search the selected knowledge base at the user's explicit "
                 "numeric SVN revision. Use knowledge_svn_update only when applicable evidence is missing. "
-                "After it succeeds, source_access.directory is the container-local read-only checkout root. "
+                "候选适用时先用 knowledge_get_code_answer 读取完整同版本答案，核对覆盖范围和例外。历史消息和搜索片段仅作线索。"
+                "更新已提交时用 knowledge_get_source_operation 查询进度，取得 source_access.directory 后才可搜索，"
+                "显式指定授权路径，不省略 path 或使用点号。未能核验的部分要明确说明。"
                 "Read/Glob/Grep are restricted to its authorized paths; no source access exists before that grant. "
                 "调查时先列出会改变业务答案的关键条件和待核实分支。利用知识库已有线索直接定位已知文件和行号。"
-                "同一范围的独立符号优先用一次 Grep 的 A|B 合并搜索，限定已知目录与类型。命中偏斜或截断时分别补查。"
-                "大范围定位用 files_with_matches。宿主给出首个命中行和建议 offset 后，可直接 Read，无需为定位再搜同一文件。"
-                "把已知且相互独立的 2 到 4 个 Read 放在同一条模型响应里并行调用，有依赖时按顺序查。"
+                "每轮集中查证一组相关条件。同范围多个符号用一次 Grep(pattern='入口名|条件名|错误码',output_mode='files_with_matches')，限定已知目录与类型。"
+                "定位中 # 为本次返回的文件序号，词为简单字面量按 | 分隔的序号。content 中 source/ 代表已授权根。"
+                "直接按 offset、limit 读相关窗口，相邻命中已合并。将独立 Read 或不同范围的 Grep 在一条响应中发起 2 到 4 个，"
+                "按 Read 调用标识匹配证据。无需在同一文件逐词重搜。有依赖时顺序查，偏斜、截断或遗漏时分别补查。"
                 "默认 Grep 返回 40 条，Read 读取 120 行。按需扩读完整条件、调用方和例外。已有证据 ID 仅证明该范围被核验，不能替代业务判断。"
                 "每次取得证据后按原问题检查缺口。如果证据充分就保存并回答，存在重要缺口或矛盾则继续查证。"
                 "不要为了减少调用而放弃必要核查，也不要沿着无关符号扩散。 "

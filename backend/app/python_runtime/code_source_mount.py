@@ -1,6 +1,7 @@
 """Original-Job readonly checkout guard and bounded, host-observed file evidence."""
 
 import asyncio
+import re
 import time
 from collections import deque
 from collections.abc import Callable
@@ -21,6 +22,11 @@ from app.python_runtime.code_answer_finalization import CodeAnswerFinalization
 
 if TYPE_CHECKING:
     from app.python_runtime.job_sandbox import JobSandbox
+
+
+def _call_label(tool: str, call_id: str) -> str:
+    # SDK 可按完成次序拼接并行工具反馈，不能按顺序匹配。
+    return f" {tool}({call_id})" if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", call_id) else ""
 
 
 class CodeSourceMount:
@@ -72,6 +78,8 @@ class CodeSourceMount:
     def record_denial(self, call_id: str, code: str, location: object = "") -> None:
         from app.python_runtime.code_tool_errors import code_tool_failure, search_error_location
 
+        if code == "CODE_READ_GRANT_REQUIRED":
+            self.answers.missing_grant()
         if call_id:
             self.tool_denials[call_id] = (
                 code_tool_failure(code)["code"],
@@ -248,6 +256,7 @@ class CodeSourceMount:
                     batches=batch.batches,
                     retained_files=len(batch.paths),
                     skipped_files=batch.skipped,
+                    **batch.navigation_metrics,
                 )
                 try:
                     batch.close()
@@ -302,7 +311,9 @@ class CodeSourceMount:
             name = observed["tool"]
             if name == "Grep":
                 self.reader.identity.check()
-                return self.searches[call_id].render(response, progress=self.progress)
+                result = self.searches[call_id].render(response, progress=self.progress)
+                result["hookSpecificOutput"]["additionalContext"] += _call_label(name, call_id)
+                return result
             if name == "Read":
                 # Only the real SDK text-Read output structure is accepted. A shape
                 # mismatch raises and is blocked by the fail-closed PostToolUse hook.
@@ -330,6 +341,7 @@ class CodeSourceMount:
                         "evidence": proof,
                     },
                 )
+                self.answers.verified_read(self.grant["analysis_id"])
                 self.evidence.append(
                     f"{recorded['evidence_id']} L{data['line_start']}-{data['line_end']}"
                 )
@@ -352,11 +364,13 @@ class CodeSourceMount:
                         + str(data["line_start"])
                         + "-"
                         + str(data["line_end"])
+                        + _call_label(name, call_id)
                         + self.progress.read(
                             args["file_path"],
                             data["line_start"],
                             data["line_end"],
                             recorded["evidence_id"],
+                            metrics=self._metrics[call_id],
                         ),
                     }
                 }

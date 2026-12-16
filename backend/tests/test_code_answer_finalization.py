@@ -34,7 +34,7 @@ from app.modules.mcp_audit import McpAuditCoordinator, McpAuditContext
 workspace = workspace_fixture
 
 
-def bind(state, analysis="analysis", *, question="Synthetic code question", base="kb-synthetic"):
+def search_code(state, *, question="Synthetic code question", base="kb-synthetic"):
     search = dict(
         source_kind="code",
         search_id="search",
@@ -45,6 +45,11 @@ def bind(state, analysis="analysis", *, question="Synthetic code question", base
         requested_revision=100,
     )
     state.observe("knowledge_search", {"query": question}, search)
+    return search
+
+
+def bind(state, analysis="analysis", *, question="Synthetic code question", base="kb-synthetic"):
+    search = search_code(state, question=question, base=base)
     update = {
         k: search[k] for k in ("environment", "knowledge_base_id", "source_id", "checkout_id")
     }
@@ -60,6 +65,119 @@ def bind(state, analysis="analysis", *, question="Synthetic code question", base
         },
     )
     return update
+
+
+@pytest.mark.parametrize("path", [None, ".", "src", "source/src", "sandbox", "alias"])
+def test_ungranted_investigation_is_denied_and_corrected_once(tmp_path, path):
+    sandbox = JobSandboxManager(tmp_path / "sandboxes").create("recover-test")
+    mount = CodeSourceMount(root=tmp_path, capability={}, check=lambda _: {})
+    sandbox.source_mount = mount
+    search_code(mount.answers)
+    context = SimpleNamespace(
+        timeout_seconds=300, effective_tool_names=("Glob", "Grep", "Read"), mcp_bindings=()
+    )
+    budget = ToolCallBudget(12)
+    hooks = _code_source_hook_options(load_claude_agent_sdk(), sandbox, context, budget)["hooks"]
+    before = hooks["PreToolUse"][0].hooks[0]
+    stop = hooks["Stop"][0].hooks[0]
+    if path == "sandbox":
+        path = str(sandbox.path)
+    if path == "alias":
+        path = str(sandbox.path / "source")
+    args = {"pattern": "private-pattern"}
+    if path is not None:
+        args["path"] = path
+
+    async def run():
+        for tool in ("Glob", "Grep"):
+            result = await before({"tool_name": tool, "tool_input": args}, tool, None)
+            output = result["hookSpecificOutput"]
+            assert output["permissionDecision"] == "deny"
+            assert "CODE_READ_GRANT_REQUIRED" in output["permissionDecisionReason"]
+            assert "knowledge_get_source_operation" in str(output)
+            assert "private-pattern" not in str(output)
+        assert budget.attempted == 2 and not mount.pending and not mount.evidence
+        # Another search changes neither the grant nor the evidence.
+        search_code(mount.answers)
+        event = {"last_assistant_message": "合成结论"}
+        assert await stop({**event, "stop_hook_active": True}, None, None) == {}
+        recovery = await stop(event, None, None)
+        assert recovery["decision"] == "block"
+        assert "knowledge_get_code_answer" in recovery["reason"]
+        assert "knowledge_svn_update" in recovery["reason"]
+        assert await stop(event, None, None) == {}
+        answer = mount.answers.qualify("合成结论")
+        assert "未能核验" in answer and answer.endswith("合成结论")
+        assert _code_save_fallback(sandbox, None, budget_failed=True) == answer
+        assert mount.answers.qualify(answer) == answer
+        bind(mount.answers)
+        assert "未能核验" in mount.answers.qualify("合成结论")
+        mount.answers.verified_read("analysis")
+        assert mount.answers.qualify("合成结论") == "合成结论"
+        mount.grant = {"analysis_id": "analysis"}
+        assert "knowledge_save_code_answer" in (await stop(event, None, None))["reason"]
+
+    try:
+        asyncio.run(run())
+    finally:
+        sandbox.cleanup()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "different_version",
+        "hint",
+        "other_environment",
+        "other_source",
+        "missing_ref",
+        "summary",
+        "other_search",
+    ],
+)
+def test_only_observed_exact_full_answer_with_citation_satisfies_denied_scope(case):
+    state = CodeAnswerFinalization()
+    value = search_code(state)
+    state.missing_grant()
+    value.update(
+        content_scope="full_answer",
+        support_status="supported",
+        match_kind="exact",
+        requires_verification=False,
+        svn_revision=100,
+        matched_revision=100,
+        document_id="doc",
+        revision_id="rev",
+    )
+    value.update(
+        {
+            "different_version": {"matched_revision": 101},
+            "hint": {"match_kind": "higher_revision_hint", "requires_verification": True},
+            "other_environment": {"environment": "different"},
+            "other_source": {"source_id": "other"},
+            "summary": {"content_scope": "matched_chunks_with_conditions"},
+            "other_search": {"search_id": "unbound"},
+        }.get(case, {})
+    )
+    state.observe("knowledge_get_code_answer", {}, value)
+    answer = "合成结论" + ("" if case == "missing_ref" else "\n<!-- code-answer:doc@rev -->")
+    assert (state.qualify(answer) == answer) == (case == "ok")
+    assert bool(state.stop(None, budget_available=True, answer=answer)) == (case != "ok")
+
+
+@pytest.mark.parametrize("blocked", ["budget", "terminal", "submitted", "no_code_search"])
+def test_denied_recovery_never_restarts_failed_or_submitted_update(blocked):
+    state = CodeAnswerFinalization()
+    if blocked != "no_code_search":
+        search_code(state)
+    state.missing_grant()
+    if blocked == "submitted":
+        bind(state)
+    if blocked == "terminal":
+        state.failed("knowledge_authorization_changed")
+    assert not state.stop(None, budget_available=blocked != "budget", answer="合成回答")
+    assert ("未能核验" in state.qualify("合成回答")) == (blocked != "no_code_search")
 
 
 def test_rephrased_save_uses_bound_question_and_keeps_server_evidence_gate(workspace):

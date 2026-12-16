@@ -83,7 +83,12 @@ def test_secret_paths_render_without_home_warning(tmp_path, values, expected):
     # Compose interpolation, not a simulated Windows filesystem/daemon acceptance.
     env_file = tmp_path / ".env"
     env_file.write_text("")
-    environment = {"PATH": os.environ["PATH"], **values}
+    # Compose 在隔离项目目录中解析所有服务的 env_file，使用同一个空白测试文件。
+    environment = {
+        "PATH": os.environ["PATH"],
+        "BROWSER_EVIDENCE_STORAGE_ENV_FILE": str(env_file),
+        **values,
+    }
     cli = shutil.which("docker-compose")
     if not cli:
         pytest.skip("Standalone Compose executable required to isolate HOME lookup")

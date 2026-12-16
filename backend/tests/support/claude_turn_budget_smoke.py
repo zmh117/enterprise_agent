@@ -31,6 +31,9 @@ class Provider(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    def next_tools(self, index, messages):
+        return Provider.sequence[index] if index < len(Provider.sequence) else []
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         if "count_tokens" in self.path:
@@ -43,7 +46,7 @@ class Provider(BaseHTTPRequestHandler):
             return
         index = Provider.requests
         Provider.requests += 1
-        blocks = Provider.sequence[index] if index < len(Provider.sequence) else []
+        blocks = self.next_tools(index, body.get("messages", []))
         Provider.facts.append(
             {
                 "path": self.path,

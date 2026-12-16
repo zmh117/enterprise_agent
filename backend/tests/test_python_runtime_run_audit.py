@@ -65,7 +65,16 @@ def test_code_tool_audit_keeps_denial_and_pending_status_without_source_bodies(t
                 "status": "DENIED",
                 "error_code": "CODE_SOURCE_SENSITIVE",
                 "response_summary": {"text": "DO_NOT_COPY"},
-                "source_metrics": {"duration_ms": 42, "scan_bytes": -1, "pattern": "DO_NOT_COPY"},
+                "source_metrics": {
+                    "duration_ms": 42,
+                    "scan_bytes": -1,
+                    "pattern": "DO_NOT_COPY",
+                    "read_lines": 40,
+                    "overlap_lines": 2,
+                    "covered_locations": 0,
+                    "located_lines": "DO_NOT_COPY",
+                    "suggested_reads": True,
+                },
             },
             {
                 "tool_call_id": "glob-2",
@@ -81,7 +90,12 @@ def test_code_tool_audit_keeps_denial_and_pending_status_without_source_bodies(t
         ("Glob", "STARTED"),
     ]
     assert audit["tool_executions"][0]["error_code"] == "CODE_SOURCE_SENSITIVE"
-    assert audit["tool_executions"][0]["source_metrics"] == {"duration_ms": 42}
+    assert audit["tool_executions"][0]["source_metrics"] == {
+        "duration_ms": 42,
+        "read_lines": 40,
+        "overlap_lines": 2,
+        "covered_locations": 0,
+    }
     assert "started_at" in audit["tool_executions"][0]
     assert "source_metrics" not in audit["tool_executions"][1]
     assert audit["summary"]["tool_call_count"] == 2

@@ -1,7 +1,8 @@
 """Fixed source-tool refusal facts, safe for ordinary tool audit."""
 
 MESSAGES = {
-    "CODE_READ_GRANT_REQUIRED": "尚未取得源码读取授权，请先完成指定版本的检出核验",
+    "CODE_READ_GRANT_REQUIRED": "尚未取得源码读取授权。先检索指定版本，缺证时用成功的 search_id 调用 knowledge_svn_update。已提交则用 knowledge_get_source_operation 查询，取得 source_access.directory 后再读授权路径。授权失败时停止并说明未核验。",
+    "CODE_SOURCE_DIRECTORY_REQUIRED": "请明确选择 source_access.directory 下的授权目录或文件。不能搜索沙盒根目录，附件和笔记请分别指定 inputs 或 work/notes。",
     "CODE_CHECKOUT_IDENTITY_CHANGED": "检出目录身份异常，需要维护核验后再使用",
     "CODE_CHECKOUT_SOURCE_MISMATCH": "源码版本或路径类型不匹配；Read 指定文件，Glob 指定目录，Grep 支持授权目录或文件",
     "CODE_CHECKOUT_DIRTY": "源码路径未受 SVN 管理、已删除或内容有本地改动，请核验检出目录",

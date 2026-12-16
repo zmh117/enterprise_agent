@@ -933,3 +933,121 @@ def test_progress_is_scoped_bounded_and_does_not_hide_other_branches(setup):
     for n in range(50):
         first.read("some.cpp", 1, 5, f"recent-{n}")
     assert "ev-a" not in first.search(args, 7000, places, True)
+
+
+def test_merged_search_keeps_late_alternative_and_only_plans_visible_files(setup):
+    reader, sandbox, mount = setup
+    add_file(reader, "src/dense.cpp", b"dense\n" * 18 + b"//\n" * 281 + b"lateSymbol\n")
+    add_file(reader, "src/unshown.cpp", b"//\n" * 181 + b"lateSymbol\n")
+
+    async def run():
+        await mount.before_native(
+            "Grep",
+            {
+                "path": "source/src",
+                "pattern": "dense|lateSymbol",
+                "output_mode": "files_with_matches",
+                "head_limit": 1,
+            },
+            "combined",
+        )
+        batch = mount.searches["combined"]
+        files = [str(sandbox.path / p) for p in batch.paths]
+        output = (await mount.after_native("combined", {"filenames": files}))["hookSpecificOutput"]
+        hint = output["additionalContext"]
+        assert "complete=false" in hint and "仅列部分定位" in hint
+        assert "L1,2,3,4,5,6,7 offset=1 limit=50 词1" in hint
+        assert "L300 offset=280 limit=64 词2" in hint and "L182" not in hint
+        assert "dense|" not in hint and "并行 Read" in hint
+        assert not mount.evidence and not mount.pending and sandbox.usage() == (0, 0)
+        events = [{"tool_call_id": "combined", "status": "SUCCEEDED"}]
+        mount.apply_denials(events)
+        metrics = events[0]["source_metrics"]
+        assert metrics["located_lines"] == 8 and metrics["suggested_reads"] == 2
+        assert metrics["covered_locations"] == 0 and all(type(x) is int for x in metrics.values())
+
+    asyncio.run(run())
+
+
+def test_plan_trims_covered_ranges_without_merging_across_verified_branch(setup):
+    _, _, mount = setup
+    progress = mount.progress
+    progress.read("a", 50, 70, "ev1")
+    progress.read("a", 60, 80, "ev2")
+    metrics = {}
+    progress.read("a", 55, 74, "ev3", metrics=metrics)
+    assert metrics == {"read_lines": 20, "overlap_lines": 20}
+    hint = progress.search(
+        {}, 2, [("a", i) for i in (38, 44, 63, 81, 220)] + [("b", 63)], False, metrics=metrics
+    )
+    assert "#1 L38,44 offset=18 limit=32" in hint
+    assert "#1 L63 已有 ev3" in hint and "#1 L81 offset=81 limit=44" in hint
+    assert "#2 L63 offset=43" in hint and "#1 L220 offset=200" in hint
+    assert metrics["covered_locations"] == 1 and metrics["suggested_reads"] == 4
+    more = progress.search({}, 5, [(str(x), 25) for x in range(6)], False)
+    assert more.count("offset=") == 4 and "仅列部分定位" in more
+    # 前四个文件重复命中第一个符号时，保留靠后的不同分支。
+    terms = {str(i): {1 if i < 5 else 2: 25} for i in range(6)}
+    rare = progress.search({}, 6, [(str(i), 25) for i in range(6)], False, terms=terms)
+    assert rare.count("offset=") == 4 and "#6 L25 offset=5 limit=64 词2" in rare
+
+
+def test_parallel_read_receipts_retain_call_identity_and_short_paths(setup):
+    reader, sandbox, mount = setup
+
+    def check(request):
+        if request["action"] == "evidence":
+            return {"evidence_id": "ev-" + request["evidence"]["tool_call_id"], "svn_revision": 7}
+        return deepcopy(reader.grant)
+
+    mount.check = check
+
+    async def run():
+        await mount.before_native("Grep", {"path": "source/src", "pattern": "发布.败"}, "g")
+        response = {"content": "\n".join(p + ":2:发布失败" for p in mount.searches["g"].paths)}
+        result = (await mount.after_native("g", response))["hookSpecificOutput"]
+        assert "词1" not in result["additionalContext"]
+        rows = result["updatedToolOutput"]["content"].splitlines()
+        assert len(rows) == 2 and all(row.startswith("source/src/") for row in rows)
+        for n, row in enumerate(rows):
+            await mount.before_native("Read", {"file_path": row.split(":")[0]}, f"r{n}")
+        for n in (1, 0):
+            data = {
+                "filePath": rows[n].split(":")[0],
+                "content": "",
+                "numLines": 3,
+                "startLine": 1,
+                "totalLines": 3,
+            }
+            output = await mount.after_native(f"r{n}", {"type": "text", "file": data})
+            hint = output["hookSpecificOutput"]["additionalContext"]
+            assert f"Read(r{n})" in hint and f"ev-r{n}" in hint
+        assert not mount.pending and sandbox.usage() == (0, 0)
+
+    asyncio.run(run())
+
+
+def test_missing_path_after_grant_never_searches_root_or_repeats_update(setup):
+    _, sandbox, mount = setup
+    sdk = SimpleNamespace(hook_matcher=lambda **kwargs: SimpleNamespace(**kwargs))
+    context = SimpleNamespace(
+        timeout_seconds=300, effective_tool_names=("Glob", "Grep", "Read"), mcp_bindings=()
+    )
+    hooks = _code_source_hook_options(sdk, sandbox, context, ToolCallBudget(10))["hooks"]
+    before = hooks["PreToolUse"][0].hooks[0]
+
+    async def run():
+        for tool in ("Glob", "Grep"):
+            event = {"tool_name": tool, "tool_input": {"pattern": "synthetic"}}
+            result = (await before(event, tool, None))["hookSpecificOutput"]
+            assert result["permissionDecision"] == "deny"
+            assert "CODE_SOURCE_DIRECTORY_REQUIRED" in result["permissionDecisionReason"]
+            assert "knowledge_svn_update" not in str(result)
+        assert not mount.searches and not mount.evidence and not mount.pending
+        assert sandbox.normalize_source_alias("Grep", {"path": str(sandbox.path / "source")}) == {
+            "path": "source"
+        }
+        invalid = str(sandbox.path / "source-other")
+        assert sandbox.normalize_source_alias("Grep", {"path": invalid}) == {"path": invalid}
+
+    asyncio.run(run())

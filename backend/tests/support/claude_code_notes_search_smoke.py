@@ -8,6 +8,7 @@ import asyncio
 from contextlib import aclosing
 from copy import deepcopy
 import json
+import re
 import tempfile
 import threading
 from pathlib import Path
@@ -23,6 +24,42 @@ from app.python_runtime.code_source_mount import CodeSourceMount
 from app.python_runtime.job_sandbox import JobSandboxManager
 from app.python_runtime.mcp_config import _code_source_hook_options
 from app.python_runtime.turn_budget import TurnBudget
+
+
+class SearchProvider(Provider):
+    """从真实 SDK 下一请求里的定位信息生成同轮读取，不预填窗口。"""
+
+    def next_tools(self, index, messages):
+        if index == 2:
+            context = json.dumps(messages, ensure_ascii=False)
+            assert "source/src/Review.cpp:2:发布失败" in context
+            assert ".code-search/" not in context
+            plan = re.findall(r"#(\d+) L2,3 offset=(\d+) limit=(\d+) 词1,2", context)
+            files = next(
+                block["content"].splitlines()[1:]
+                for message in messages
+                if message["role"] == "user"
+                for block in message["content"]
+                if isinstance(block, dict) and block.get("tool_use_id") == "tool_1_0"
+            )
+            assert len(plan) == len(files) == 2
+            return [
+                (
+                    "Read",
+                    {
+                        "file_path": "source/src/" + Path(files[int(n) - 1]).name,
+                        "offset": int(offset),
+                        "limit": int(limit),
+                    },
+                )
+                for n, offset, limit in plan
+            ]
+        if index == 3:
+            context = json.dumps(messages, ensure_ascii=False)
+            for n in range(2):
+                assert f"ev-tool_2_{n}; SVN r7; lines 1-3 Read(tool_2_{n})" in context
+            assert "中文规则" in context
+        return super().next_tools(index, messages)
 
 
 async def main():  # noqa: PLR0915
@@ -91,15 +128,12 @@ async def main():  # noqa: PLR0915
                     "Grep",
                     {
                         "path": str(reader.root / "src"),
-                        "pattern": "发布失败",
+                        "pattern": "发布失败|return",
                         "output_mode": "files_with_matches",
                     },
                 )
             ],
-            [
-                ("Read", {"file_path": str(reader.root / "src" / name), "offset": 1, "limit": 3})
-                for name in ("Review.cpp", "订单.cpp")
-            ],
+            [],  # SearchProvider 从实际定位生成这一轮的读取
             [
                 (
                     "Write",
@@ -114,7 +148,7 @@ async def main():  # noqa: PLR0915
             [("Write", {"file_path": "outputs/forbidden.md", "content": "must not execute"})],
         ]
         Provider.requests, Provider.facts = 0, []
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SearchProvider)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             terminal = None
@@ -163,7 +197,8 @@ async def main():  # noqa: PLR0915
             assert not (sandbox.path / "outputs/forbidden.md").exists()
             assert not list((sandbox.path / ".code-search").glob("**/*.md"))
             advice = results[1]["hookSpecificOutput"]["additionalContext"]
-            assert "#1 L2 offset=1" in advice and "#2 L2 offset=1" in advice
+            assert "#1 L2,3 offset=1" in advice and "#2 L2,3 offset=1" in advice
+            assert Provider.facts[2]["responded_tools"] == ["Read", "Read"]
             assert len(mount.evidence) == 2 and reader.index_hits == 4
             assert calls.attempted == 8 and turns.snapshot()["exempt"] == 5
             print(
