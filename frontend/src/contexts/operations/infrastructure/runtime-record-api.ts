@@ -95,7 +95,16 @@ export async function getConversation(sessionId: string) {
 }
 
 export async function getFileOperations() {
-  return fileOperationsSchema.parse(
+  const parsed = fileOperationsSchema.safeParse(
     await apiRequest("/api/admin/file-operations")
   )
+  if (!parsed.success) {
+    throw new ApiError({
+      status: 0,
+      code: "file_operations_invalid",
+      message:
+        "文件运维数据格式异常，请重新加载。若问题持续，请检查前后端版本是否一致。",
+    })
+  }
+  return parsed.data
 }

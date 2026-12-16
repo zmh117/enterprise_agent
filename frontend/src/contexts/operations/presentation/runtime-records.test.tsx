@@ -233,7 +233,7 @@ function executionSummary(overrides: Record<string, unknown> = {}) {
   }
 }
 
-function fileOperations(overrides: Record<string, unknown> = {}) {
+function fileOperations(processingOverrides: Record<string, unknown> = {}) {
   return {
     file_service: { configured: true, ready: true, reason_code: "ready" },
     file_worker: {
@@ -356,6 +356,7 @@ function fileOperations(overrides: Record<string, unknown> = {}) {
           },
         ],
       },
+      ...processingOverrides,
     },
     backlog: {
       cleanup: 0,
@@ -370,6 +371,21 @@ function fileOperations(overrides: Record<string, unknown> = {}) {
     domain_outbox_earliest_created_at: "",
     domain_outbox_failure_code: "",
     recent_cleanup: null,
+  }
+}
+
+function processingSummary(overrides: Record<string, unknown> = {}) {
+  return {
+    configured: true,
+    ready: true,
+    reason_code: "ready",
+    expected_workers: 2,
+    active_workers: 2,
+    eligible_workers: 2,
+    slots_total: 2,
+    slots_occupied: 1,
+    slots_quarantined: 0,
+    oldest_lease_expires_at: "",
     ...overrides,
   }
 }
@@ -518,6 +534,83 @@ function renderRoute(
 }
 
 describe("runtime provenance records", () => {
+  it("shows aggregated worker and slot metrics without component probes", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      response(fileOperations({ file_processing_worker: processingSummary() }))
+    )
+    renderRoute(
+      "/operations/jobs?tab=files",
+      "/operations/jobs",
+      <RuntimeRecordsPage />
+    )
+
+    expect(await screen.findByText("文档解析/OCR 就绪")).toBeInTheDocument()
+    expect(screen.getByText("在线 2 · 符合条件 2 · 预期 2")).toBeInTheDocument()
+    expect(screen.getByText("占用 1 / 2 · 已隔离 0")).toBeInTheDocument()
+    expect(screen.queryByText("文档处理依赖")).not.toBeInTheDocument()
+    expect(screen.getByText("清理积压")).toBeInTheDocument()
+    expect(screen.getByText("最近失败")).toBeInTheDocument()
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+  })
+
+  it("keeps queue and capacity details visible when processing is unavailable", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      response(
+        fileOperations({
+          ready: false,
+          reason_code: "docling_slot_quarantined",
+          file_processing_worker: processingSummary({
+            ready: false,
+            reason_code: "docling_slot_quarantined",
+            slots_quarantined: 1,
+          }),
+        })
+      )
+    )
+    renderRoute(
+      "/operations/jobs?tab=files",
+      "/operations/jobs",
+      <RuntimeRecordsPage />
+    )
+
+    expect(await screen.findByText("文档解析/OCR 不可用")).toBeInTheDocument()
+    expect(screen.getByText("占用 1 / 2 · 已隔离 1")).toBeInTheDocument()
+    expect(screen.getByText("文档处理队列")).toBeInTheDocument()
+    expect(screen.queryByText(/Docling 就绪/)).not.toBeInTheDocument()
+  })
+
+  it("offers a readable retry on invalid metrics and respects overall queue readiness", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() =>
+        response(
+          fileOperations({
+            file_processing_worker: processingSummary({ slots_total: -1 }),
+          })
+        )
+      )
+      .mockImplementation(() =>
+        response(
+          fileOperations({
+            ready: false,
+            reason_code: "file_processing_queue_unavailable",
+            file_processing_worker: processingSummary(),
+          })
+        )
+      )
+    renderRoute(
+      "/operations/jobs?tab=files",
+      "/operations/jobs",
+      <RuntimeRecordsPage />
+    )
+
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("文件运维数据格式异常")
+    expect(alert).not.toHaveTextContent(/invalid_type|invalid_union|components/)
+    fireEvent.click(screen.getByRole("button", { name: "重新加载" }))
+    expect(await screen.findByText("文档解析/OCR 不可用")).toBeInTheDocument()
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+  })
+
   it("shows live document processing dependencies and queue state", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       if (String(input).startsWith("/api/admin/file-operations")) {

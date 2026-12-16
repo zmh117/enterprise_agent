@@ -606,16 +606,35 @@ const documentProcessingOperationsSchema = z.object({
     .default([]),
 })
 
-export const fileOperationsSchema = z.object({
-  file_service: z.object({
-    configured: z.boolean(),
-    ready: z.boolean(),
-    reason_code: z.string(),
+const readinessSchema = z.object({
+  configured: z.boolean(),
+  ready: z.boolean(),
+  reason_code: z.string(),
+})
+
+// File Service 优先提供多实例汇总，直接探测单个 Worker 时才有组件明细。
+const processingWorkerSchema = z.union([
+  readinessSchema.extend({
+    expected_workers: z.number().int().nonnegative(),
+    active_workers: z.number().int().nonnegative(),
+    eligible_workers: z.number().int().nonnegative(),
+    slots_total: z.number().int().nonnegative(),
+    slots_occupied: z.number().int().nonnegative(),
+    slots_quarantined: z.number().int().nonnegative(),
+    oldest_lease_expires_at: z.string(),
   }),
-  file_worker: z.object({
-    configured: z.boolean(),
-    ready: z.boolean(),
-    reason_code: z.string(),
+  readinessSchema.extend({
+    components: z.object({
+      rabbitmq: z.enum(["ready", "unavailable"]),
+      file_service: z.enum(["ready", "unavailable"]),
+      docling: z.enum(["ready", "unavailable"]),
+    }),
+  }),
+])
+
+export const fileOperationsSchema = z.object({
+  file_service: readinessSchema,
+  file_worker: readinessSchema.extend({
     attachment_queue: z.object({
       availability: z.string(),
       ready: z.number().int().nonnegative().nullable(),
@@ -623,20 +642,8 @@ export const fileOperationsSchema = z.object({
       consumers: z.number().int().nonnegative().nullable(),
     }),
   }),
-  document_processing: z.object({
-    configured: z.boolean(),
-    ready: z.boolean(),
-    reason_code: z.string(),
-    file_processing_worker: z.object({
-      configured: z.boolean(),
-      ready: z.boolean(),
-      reason_code: z.string(),
-      components: z.object({
-        rabbitmq: z.enum(["ready", "unavailable"]),
-        file_service: z.enum(["ready", "unavailable"]),
-        docling: z.enum(["ready", "unavailable"]),
-      }),
-    }),
+  document_processing: readinessSchema.extend({
+    file_processing_worker: processingWorkerSchema,
     queues: z.object({
       processing: z.object({
         availability: z.string(),

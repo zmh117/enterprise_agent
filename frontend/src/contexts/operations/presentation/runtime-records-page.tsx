@@ -382,6 +382,7 @@ export function RuntimeRecordsPage() {
 function FileOperationsPanel({ value }: { value: FileOperations }) {
   const queue = value.file_worker.attachment_queue
   const documentProcessing = value.document_processing
+  const worker = documentProcessing.file_processing_worker
   const processingQueues = documentProcessing.queues
   const processingOperations = documentProcessing.operations
   const backlog = value.backlog
@@ -421,10 +422,23 @@ function FileOperationsPanel({ value }: { value: FileOperations }) {
             label="文档处理重试 / DLQ"
             value={`retry ${processingQueues.retry.ready ?? "-"} · dead ${processingQueues.dead.ready ?? "-"}`}
           />
-          <Metric
-            label="文档处理依赖"
-            value={`RabbitMQ ${formatDependencyState(documentProcessing.file_processing_worker.components.rabbitmq)} · File Service ${formatDependencyState(documentProcessing.file_processing_worker.components.file_service)} · Docling ${formatDependencyState(documentProcessing.file_processing_worker.components.docling)}`}
-          />
+          {"components" in worker ? (
+            <Metric
+              label="文档处理依赖"
+              value={`RabbitMQ ${formatDependencyState(worker.components.rabbitmq)} · File Service ${formatDependencyState(worker.components.file_service)} · Docling ${formatDependencyState(worker.components.docling)}`}
+            />
+          ) : (
+            <>
+              <Metric
+                label="文档处理进程"
+                value={`在线 ${worker.active_workers} · 符合条件 ${worker.eligible_workers} · 预期 ${worker.expected_workers}`}
+              />
+              <Metric
+                label="Docling 槽位"
+                value={`占用 ${worker.slots_occupied} / ${worker.slots_total} · 已隔离 ${worker.slots_quarantined}`}
+              />
+            </>
+          )}
           <Metric
             label="清理积压"
             value={`总计 ${backlog.cleanup} · staging ${backlog.staging} · 附件 ${backlog.attachment}`}
