@@ -913,7 +913,7 @@ def test_navigation_links_current_read_evidence_and_keeps_incomplete_search_open
     asyncio.run(run())
 
 
-def test_progress_is_scoped_bounded_and_does_not_hide_other_branches(setup):
+def test_progress_keeps_early_evidence_and_does_not_hide_other_branches():
     from app.python_runtime.code_investigation import CodeInvestigation
     from app.python_runtime.code_search_options import search_options
 
@@ -930,9 +930,67 @@ def test_progress_is_scoped_bounded_and_does_not_hide_other_branches(setup):
     follow = first.search({**args, "pattern": "follow_up"}, 7000, places, True)
     assert "合并" in follow and "覆盖不完整" in follow
     assert "synthetic_only" not in follow and "follow_up" not in follow
+    first.read("a.cpp", 4, 8, "ev-b")
     for n in range(50):
-        first.read("some.cpp", 1, 5, f"recent-{n}")
-    assert "ev-a" not in first.search(args, 7000, places, True)
+        first.read(f"other-{n}.cpp", 1, 5, f"recent-{n}")
+
+    metrics = {}
+    hits = [("a.cpp", i) for i in (1, 5, 9)]
+    hint = first.search(args, 7000, hits, True, metrics=metrics)
+    assert "#1 L1 已有 ev-a" in hint and "#1 L5 已有 ev-b" in hint
+    assert "#1 L9 offset=9" in hint
+    assert metrics == {"located_lines": 3, "covered_locations": 2, "suggested_reads": 1}
+    assert "ev-a" in first.read("a.cpp", 1, 2, "ev-recheck", metrics=metrics)
+    first.read("a.cpp", 2, 10, "ev-expand", metrics=metrics)
+    assert metrics["read_lines"] == 9 and metrics["overlap_lines"] == 7
+    assert first.progress_counts == (54, 51, 4)
+    assert second.progress_counts == (0, 0, 1)
+
+
+@pytest.mark.parametrize(
+    "pattern,expected", [("initial_symbol", "相同检索"), ("different_symbol", "已有多次检索")]
+)
+def test_progress_retains_early_search_and_scope_with_real_counts(pattern, expected):
+    from app.python_runtime.code_investigation import CodeInvestigation
+
+    progress = CodeInvestigation()
+    original = {"path": "src/initial", "pattern": "initial_symbol", "glob": "*.py"}
+    assert not progress.search(original, 512, [], False)
+    for n in range(40):
+        progress.search({**original, "path": f"src/other-{n}"}, 700, [], False)
+    assert not progress.search({**original, "glob": "*.cpp"}, 512, [], False)
+    query = {**original, "pattern": pattern}
+    hint = progress.search(query, 512, [], True)
+    assert expected in hint and "覆盖不完整" in hint
+    assert "src/initial" not in hint and "symbol" not in hint
+    assert progress.progress_counts == (0, 0, 43)
+    assert not CodeInvestigation().search(query, 512, [], True)
+
+
+def test_navigation_history_outlives_resume_summary_and_clears_after_save(setup):
+    reader, _, mount = setup
+
+    async def run():
+        path = str(reader.root / "src/Review.cpp")
+        for i in range(60):
+            mount.progress.read(path, i + 1, i + 1, f"ev-{i}")
+            mount.evidence.append(f"ev-{i} L{i + 1}-{i + 1}")
+        mount.resume_pending = True
+        summary, _ = await mount.investigation_hint("Grep", {})
+        assert summary.count("ev-") == 8 and "ev-0 " not in summary
+        hits = [(path, i) for i in range(1, 61)]
+        hint = mount.progress.search({}, 1, hits, False)
+        assert "已有 ev-0" in hint and hint.count("已有 ev-") == 4 and "仅列部分定位" in hint
+        saved = SimpleNamespace(
+            is_error=False,
+            structured_content={"saved": True, "analysis_id": reader.grant["analysis_id"]},
+        )
+        await mount.after_mcp("knowledge_save_code_answer", saved, {})
+        assert mount.progress.progress_counts == (0, 0, 0) and not mount.evidence
+        fresh = mount.progress.search({}, 1, hits, False)
+        assert "已有 ev-" not in fresh and "相同检索" not in fresh
+
+    asyncio.run(run())
 
 
 def test_merged_search_keeps_late_alternative_and_only_plans_visible_files(setup):

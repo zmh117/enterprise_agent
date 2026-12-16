@@ -1,6 +1,5 @@
 """同一读取授权内的定位和证据提示。只影响下一步建议，不裁剪结果或限制后续工具。"""
 
-from collections import deque
 from typing import Any
 
 from app.modules.knowledge.domain.normalization import digest
@@ -43,19 +42,18 @@ def _batch(ready: list[tuple[int, int, str, set[int]]]) -> list[str]:
 
 class CodeInvestigation:
     def __init__(self) -> None:
-        self._reads: deque[tuple[str, int, int, str]] = deque(maxlen=48)
-        self._queries: deque[str] = deque(maxlen=32)
-        self._broad_scopes: deque[str] = deque(maxlen=12)
+        # 仅在当前授权和调查分支内保留元数据，条数受 Job 工具预算约束。
+        self._reads: dict[str, list[tuple[int, int, str]]] = {}
+        self._read_count = 0
+        self._queries: set[str] = set()
+        self._broad_scopes: set[str] = set()
+        self._search_count = 0
         self._since_read = 0
 
     @property
     def progress_counts(self) -> tuple[int, int, int]:
-        """只基于最近的已核验记录判定进度，不向审计暴露路径和查询。"""
-        return len(self._reads), len({item[0] for item in self._reads}), len(self._queries)
-
-    def _ranges(self, path: str) -> list[tuple[int, int, str]]:
-        key = digest(path)
-        return [(a, b, ref) for name, a, b, ref in reversed(self._reads) if name == key]
+        """只返回调查计数，不向审计暴露路径和查询。"""
+        return self._read_count, len(self._reads), self._search_count
 
     def read(
         self,
@@ -66,25 +64,27 @@ class CodeInvestigation:
         *,
         metrics: dict[str, int] | None = None,
     ) -> str:
-        ranges = self._ranges(path)
-        previous = next((ref for a, b, ref in ranges if a <= start and b >= end), None)
+        ranges = self._reads.setdefault(digest(path), [])
+        previous = next((ref for a, b, ref in reversed(ranges) if a <= start and b >= end), None)
         if metrics is not None:
             overlap: set[int] = set()
             for a, b, _ in ranges:
                 overlap.update(range(max(a, start), min(b, end) + 1))
             metrics.update(read_lines=end - start + 1, overlap_lines=len(overlap))
-        self._reads.append((digest(path), start, end, reference))
+        self._read_count += 1
         self._since_read = 0
+        hint = ""
         if previous:
-            return f"。该范围也在 {previous} 内。仅在有新疑点时扩读上下文，避免重复取证。"
-        if len(self._reads) in (3, 6, 12, 18, 24, 36):
-            recent = "，".join(f"L{a}-{b} {ref}" for a, b, ref in ranges[:3])
-            return (
+            hint = f"。该范围也在 {previous} 内。仅在有新疑点时扩读上下文，避免重复取证。"
+        elif self._read_count in (3, 6, 12, 18, 24, 36):
+            recent = "，".join(f"L{a}-{b} {ref}" for a, b, ref in reversed(ranges[-3:]))
+            hint = (
                 (f"。同文件已核验 {recent}" if recent else "")
                 + "。核对用户问题的每项结论、前提和例外。仅补查会改变回答的缺口或冲突，"
                 "独立读取可同轮发起。证据已充分则保存并回答，未证实内容保持未知。"
             )
-        return ""
+        ranges.append((start, end, reference))
+        return hint
 
     def _plan(
         self,
@@ -100,10 +100,10 @@ class CodeInvestigation:
         existing: dict[str, str] = {}
         covered = 0
         for n, (path, lines) in enumerate(by_file.items(), 1):
-            ranges = self._ranges(path)
+            ranges = self._reads.get(digest(path), [])
             pending = []
             for line in sorted(set(lines)):
-                proof = next((r for a, b, r in ranges if a <= line <= b), None)
+                proof = next((r for a, b, r in reversed(ranges) if a <= line <= b), None)
                 if proof:
                     existing.setdefault(proof, f"#{n} L{line} 已有 {proof}")
                     covered += 1
@@ -143,13 +143,14 @@ class CodeInvestigation:
     ) -> str:
         key = digest(options)
         repeated = key in self._queries
-        self._queries.append(key)
+        self._queries.add(key)
+        self._search_count += 1
         self._since_read += 1
         broad_repeat = False
         if scanned >= 512:
             scope = digest([options.get(k) for k in ("path", "glob", "type_globs")])
             broad_repeat = scope in self._broad_scopes
-            self._broad_scopes.append(scope)
+            self._broad_scopes.add(scope)
 
         hints = [self._plan(locations, terms or {}, limited, metrics)]
         if repeated:
