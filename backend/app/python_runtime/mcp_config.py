@@ -322,7 +322,13 @@ async def _source_file_input(
     args = sandbox.normalize_source_alias(name, args)
     if mount.owns_path(args.get(field)):
         return await mount.before_native(name, args, call_id)
-    if name in {"Glob", "Grep"} and _missing_search_directory(sandbox, args.get(field)):
+    # 混合任务尚未开始源码调查时，让沙盒拒绝空路径并给出文件指引。
+    # 显式源码路径已由上方的挂载守卫处理。
+    if (
+        name in {"Glob", "Grep"}
+        and (sandbox.code_notes_only or mount.grant is not None or mount.answers.searches)
+        and _missing_search_directory(sandbox, args.get(field))
+    ):
         if mount.closing or mount.answers.unavailable:
             raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
         if mount.grant is None:

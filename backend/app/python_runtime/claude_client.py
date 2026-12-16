@@ -994,6 +994,15 @@ def build_system_prompt(context: AgentExecutionContext) -> str:
             "Safety rules:\n" + _numbered(context.safety_rules),
             "Tool restrictions:\n" + _numbered(context.tool_restrictions),
             (
+                "读取或总结工作区附件无需源码授权、知识检索、环境或 SVN 版本。文件名中的版本号不代表用户要求查源码。"
+                "自动物化时使用 runtime_materialized_files 中的 relative_path。按需物化时用精确的 file_id 和 version_id "
+                "调用 file_prepare_materialization，成功后将 runtime_file_bridge.relative_path 原样传给 Read 的 file_path，"
+                "保留 inputs/ 前缀及文件名后缀，不用 display_name 猜路径。"
+                if "mcp__file_service__file_prepare_materialization" in declared_tools
+                and "Read" in declared_tools
+                else ""
+            ),
+            (
                 "Code analysis uses the original Job. Require an explicit environment (e.g. 环境：prod) and numeric SVN revision from the user; ask if missing. "
                 "If the user supplies a knowledge resource code, search with resource_code directly and use the returned knowledge_base_id for subsequent code tools; do not ask for a UUID. Otherwise use knowledge_list_bases(source_kind=code, environment=<code>); select only its matching libraries, ask if ambiguous. "
                 "Pass the same environment to every code search, full-answer read, SVN operation and save. Never reuse another environment's answer or receipt. "
@@ -1002,7 +1011,7 @@ def build_system_prompt(context: AgentExecutionContext) -> str:
                 "候选适用时先用 knowledge_get_code_answer 读取完整同版本答案，核对覆盖范围和例外。历史消息和搜索片段仅作线索。"
                 "更新已提交时用 knowledge_get_source_operation 查询进度，取得 source_access.directory 后才可搜索，"
                 "显式指定授权路径，不省略 path 或使用点号。未能核验的部分要明确说明。"
-                "Read/Glob/Grep are restricted to its authorized paths; no source access exists before that grant. "
+                "For source files, Read/Glob/Grep are restricted to the granted source paths. "
                 "调查时先列出会改变业务答案的关键条件和待核实分支。利用知识库已有线索直接定位已知文件和行号。"
                 "每轮集中查证一组相关条件。同范围多个符号用一次 Grep(pattern='入口名|条件名|错误码',output_mode='files_with_matches')，限定已知目录与类型。"
                 "定位中 # 为本次返回的文件序号，词为简单字面量按 | 分隔的序号。content 中 source/ 代表已授权根。"
@@ -1045,7 +1054,7 @@ def build_system_prompt(context: AgentExecutionContext) -> str:
                 )
                 + "Keep host-verified evidence and answer references in backend records; higher revisions remain hints."
                 " When a source operation reports a checkout identity/source/scope failure or authentication "
-                "failure, stop retrying svn_update in this Job, do not call Read/Glob/Grep without a grant, "
+                "failure, stop retrying svn_update in this Job, do not access source files without a grant, "
                 "and report that administrator repair is needed. Use the knowledge directory's environments "
                 "to locate the user's project; ask for the code library if that remains ambiguous."
                 if code_job

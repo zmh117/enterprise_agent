@@ -19,6 +19,7 @@
 
 - 执行审计：用新 Job 验证 `agent_run_audit` 持久化，以及调优摘要和折叠正文的展示。
 - 文件链路：在当前协议下，新鲜部署的 Compose 中完成无附件 Job、File MCP 读取、`select_sandbox_output → file_create_commit_intent → file_deliver_version`、缺失提交工具时失败关闭，以及断线恢复。
+  - 用同时具备文件和源码权限的应用在钉钉上传带版本号和中文文件名的测试 Markdown，在初始清单为空的新 Job 中仅要求总结附件。核对目录选择、按需物化、Read 成功和正文标记吻合，无需提供环境或 SVN 版本。另测当轮附件自动物化和未获授权的源码拒绝。
 - ONES 查询分页：在重新发布的 Agent 和应用上，用超过一页的真实数据验证 provider-cursor 与 snapshot-offset 的首页、续页和终页。
 - Schema 分页游标：在 Windows 部署完成迁移后，用新 Job 连续读取至少四页并核对完整性。
 - 压缩字段解码：用合成记录在真实 MySQL MEDIUMBLOB、SQL Server VARCHAR(MAX)、Oracle 11.2.0.4 + Instant Client 19c Thick 上验证解码、容量与文件链路。

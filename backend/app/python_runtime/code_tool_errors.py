@@ -1,4 +1,4 @@
-"""Fixed source-tool refusal facts, safe for ordinary tool audit."""
+"""Fixed source and sandbox refusal facts, safe for ordinary tool audit."""
 
 MESSAGES = {
     "CODE_READ_GRANT_REQUIRED": "尚未取得源码读取授权。先检索指定版本，缺证时用成功的 search_id 调用 knowledge_svn_update。已提交则用 knowledge_get_source_operation 查询，取得 source_access.directory 后再读授权路径。授权失败时停止并说明未核验。",
@@ -29,6 +29,15 @@ MESSAGES = {
     "CODE_SOURCE_SEARCH_LIMIT": "Glob 最多返回 100 项，请缩小目录或文件模式；源码 Grep 会自动分批，扫描预算或命中容量用尽时返回不完整标记",
     "CODE_SOURCE_SEARCH_UNAVAILABLE": "本次源码搜索工作区不可用",
     "code_notes_path_denied": "代码分析笔记只能用 Write 保存到当前 Job 的 work/notes/ 下 .md 或 .txt 文件",
+    "sandbox_path_invalid": "请指定当前任务内的有效相对路径。读取附件用物化结果中的 relative_path，查找附件用 Glob 指定 path=inputs，不能搜索沙盒根目录。",
+    "sandbox_entry_missing": "该沙盒路径不存在。读取附件请原样使用 runtime_file_bridge.relative_path 或 runtime_materialized_files 中的 relative_path，不能用显示名代替。",
+    "sandbox_entry_invalid": "Read 需要普通文本文件，Glob 需要目录。读取附件请使用物化结果中的 relative_path。",
+    "sandbox_file_type_denied": "沙盒文件仅支持 TXT、LOG 和 Markdown。用 Read 或 Grep 读取附件请指定物化结果中的完整文件 relative_path。",
+    "sandbox_tool_input_invalid": "沙盒文件工具参数无效。Glob 请指定目录和受支持的文本文件模式，如 path=inputs、pattern=**/*.md。",
+    "sandbox_file_read_only": "此沙盒文件为只读文件，不允许修改。",
+    "sandbox_write_partition_denied": "该沙盒目录不允许写入。",
+    "sandbox_symlink_denied": "沙盒路径不允许使用符号链接。",
+    "sandbox_special_file_denied": "沙盒只允许普通文件和目录。",
     "sandbox_file_limit_exceeded": "临时文件超过单文件上限，请缩小搜索范围或笔记内容",
     "sandbox_file_count_exceeded": "当前 Job 临时文件数已达上限，请缩小搜索范围",
     "sandbox_capacity_exceeded": "当前 Job 临时工作区容量不足，请缩小搜索范围",

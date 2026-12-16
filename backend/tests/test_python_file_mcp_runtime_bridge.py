@@ -109,8 +109,10 @@ class _RemoteFileSession:
                 "commit_id": f"commit-python-{self.calls}",
                 "sandbox_entry_handle": arguments["sandbox_entry_handle"],
             }
+        public = {"display_name": "source.txt", "status": "PREPARED"}
         return types.CallToolResult(
-            content=[types.TextContent(type="text", text='{"status":"PREPARED"}')],
+            content=[types.TextContent(type="text", text=json.dumps(public))],
+            structured_content=public,
             meta={
                 "enterprise-agent/mcp-call-id": f"mcp-call-python-{self.calls}",
                 "enterprise-agent/agent-tool-call-id": (f"persisted-call-python-{self.calls}"),
@@ -306,6 +308,7 @@ def _contract_bridge(
     *,
     remote: _ContractSession,
     frozen_tool_names: tuple[str, ...],
+    transfer_port: _TransferPort | None = None,
 ) -> ClaudePythonFileBridge:
     sandbox = JobSandboxManager(tmp_path / "contract-sandboxes").create("job-contract")
     return ClaudePythonFileBridge(
@@ -324,7 +327,73 @@ def _contract_bridge(
         ),
         timeout_seconds=30,
         remote_session=remote,
+        transfer_port=transfer_port,
     )
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_on_demand_materialization_returns_verified_path_in_both_mcp_views(
+    tmp_path: Path, corrupt: bool
+) -> None:
+    import asyncio
+
+    class Transfer(_TransferPort):
+        downloads = 0
+
+        def download(self, **_kwargs: Any) -> list[bytes]:
+            self.downloads += 1
+            return [SOURCE[::-1] if corrupt else SOURCE]
+
+    tool = "file_prepare_materialization"
+    transfer = Transfer()
+    bridge = _contract_bridge(
+        tmp_path,
+        remote=_ContractSession(tool_names=(tool,)),
+        frozen_tool_names=(tool,),
+        transfer_port=transfer,
+    )
+    sandbox = bridge._context.sandbox
+    assert sandbox is not None
+
+    async def exercise() -> list[types.CallToolResult]:
+        await bridge.connect()
+        async with InMemoryTransport(bridge.server["instance"]) as streams:
+            async with ClientSession(*streams) as session:
+                await session.initialize()
+                arguments = {"file_id": "file-python-1", "version_id": "version-python-0"}
+                return [
+                    await session.call_tool(tool, arguments) for _ in range(1 if corrupt else 2)
+                ]
+
+    try:
+        results = asyncio.run(exercise())
+        assert transfer.downloads == 1
+        for call, item in enumerate(results, start=1):
+            assert item.is_error is corrupt
+            assert len(item.content) == 1 and isinstance(item.content[0], types.TextContent)
+            public = json.loads(item.content[0].text)
+            serialized = item.model_dump_json(by_alias=True)
+            assert "transfer-python-1" not in serialized and SOURCE.decode() not in serialized
+            assert str(sandbox.path) not in serialized
+            if corrupt:
+                assert public["error_code"] == "file_transfer_integrity_mismatch"
+                assert "relative_path" not in serialized and "MATERIALIZED" not in serialized
+                assert sandbox.partition_usage()["inputs"] == (0, 0)
+                continue
+            assert item.structured_content == public
+            assert public["display_name"] == "source.txt"
+            assert item.meta == {
+                "enterprise-agent/mcp-call-id": f"mcp-call-python-{call}",
+                "enterprise-agent/agent-tool-call-id": f"persisted-call-python-{call}",
+            }
+            receipt = public["runtime_file_bridge"]
+            assert receipt["action"] == "MATERIALIZED"
+            assert receipt["sandbox_entry_handle"] == "sandbox-entry-python-1"
+            assert receipt["relative_path"] == "inputs/source-python.txt"
+            assert (sandbox.path / receipt["relative_path"]).read_bytes() == SOURCE
+            assert sandbox.partition_usage()["inputs"] == (1, len(SOURCE))
+    finally:
+        sandbox.cleanup()
 
 
 @pytest.mark.parametrize(
@@ -667,6 +736,8 @@ def test_real_python_runtime_sdk_loop_uses_local_file_bridge_before_model_result
                 )
                 committed = await session.call_tool("file_create_commit_intent", commit_arguments)
                 assert transfer.uploaded[0] == b"edited Python Runtime TXT"
+                assert committed.structured_content is not None
+                assert committed.structured_content["runtime_file_bridge"]["status"] == "COMMITTED"
 
                 output = sandbox / "outputs/generated.txt"
                 output.write_text("generated Python Runtime TXT", encoding="utf-8")

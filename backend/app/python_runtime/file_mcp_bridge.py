@@ -397,20 +397,19 @@ class ClaudePythonFileBridge:
                         is_error=result_is_error(remote),
                         meta=safe_meta(remote),
                     )
+                # CLI 优先将 structuredContent 交给模型，单独追加的路径文本会丢失。
+                public = {
+                    **(result_structured_content(remote) or {}),
+                    "runtime_file_bridge": bridge_result,
+                }
                 return call_tool_result(
                     content=[
-                        *remote.content,
                         types.TextContent(
                             type="text",
-                            text=json.dumps(
-                                {"runtime_file_bridge": bridge_result},
-                                ensure_ascii=False,
-                                separators=(",", ":"),
-                            ),
-                        ),
+                            text=json.dumps(public, ensure_ascii=False, separators=(",", ":")),
+                        )
                     ],
-                    structured_content=result_structured_content(remote),
-                    is_error=False,
+                    structured_content=public,
                     meta=safe_meta(remote),
                 )
             except FileTransferBoundaryError as exc:

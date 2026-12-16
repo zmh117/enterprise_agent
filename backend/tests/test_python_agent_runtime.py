@@ -1357,6 +1357,28 @@ def test_dingtalk_presentation_requires_trusted_route_marker(presentation: str |
         assert "Do not cram a whole record into one long line" in prompt
 
 
+def test_workspace_read_guidance_is_independent_of_source_grant() -> None:
+    context = AgentExecutionContext(
+        system_role="业务助手",
+        safety_rules=[],
+        user_question="总结刚才的附件",
+        project_code="synthetic",
+        allowed_tools=[],
+        tool_restrictions=[],
+        skills={},
+        retrieved_context={"code_source": {"sources": []}},
+        conversation_summary="",
+        effective_tool_names=("Read", "mcp__file_service__file_prepare_materialization"),
+    )
+    prompt = build_system_prompt(context)
+    assert "runtime_materialized_files" in prompt and "runtime_file_bridge.relative_path" in prompt
+    assert "Read" in prompt and "file_path" in prompt and "无需源码授权" in prompt
+    assert "do not call Read/Glob/Grep without a grant" not in prompt
+    assert "runtime_file_bridge.relative_path" not in build_system_prompt(
+        replace(context, effective_tool_names=("Read",))
+    )
+
+
 def test_file_job_prompt_treats_layout_ocr_as_untrusted_bounded_data() -> None:
     prompt = build_system_prompt(
         AgentExecutionContext(

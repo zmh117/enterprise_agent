@@ -67,6 +67,64 @@ def bind(state, analysis="analysis", *, question="Synthetic code question", base
     return update
 
 
+def test_workspace_file_mistakes_do_not_start_source_investigation(tmp_path):
+    from app.python_runtime.tool_policy import normalize_tool_events
+
+    sandbox = JobSandboxManager(tmp_path / "sandboxes").create("mixed-job")
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    mount = CodeSourceMount(root=sources, capability={}, check=lambda _: {})
+    sandbox.source_mount = mount
+    context = SimpleNamespace(
+        timeout_seconds=300,
+        effective_tool_names=("Glob", "Grep", "Read"),
+        mcp_bindings=(SimpleNamespace(server_code="file-service"),),
+    )
+    hooks = _code_source_hook_options(
+        load_claude_agent_sdk(), sandbox, context, ToolCallBudget(20)
+    )["hooks"]
+    before = hooks["PreToolUse"][0].hooks[0]
+
+    async def run():
+        for index, (tool, args, code) in enumerate(
+            [
+                ("Glob", {"pattern": "**/*.md"}, "sandbox_path_invalid"),
+                ("Grep", {"pattern": "private", "path": "."}, "sandbox_path_invalid"),
+                ("Grep", {"pattern": "private", "path": "inputs"}, "sandbox_file_type_denied"),
+                ("Read", {"file_path": str(sandbox.path / "private.md")}, "sandbox_path_invalid"),
+                ("Read", {"file_path": "inputs/private.md"}, "sandbox_entry_missing"),
+                ("Read", {"file_path": "../private.md"}, "sandbox_path_invalid"),
+            ]
+        ):
+            call_id = f"file-{index}"
+            result = await before({"tool_name": tool, "tool_input": args}, call_id, None)
+            decision = result["hookSpecificOutput"]
+            assert decision["permissionDecision"] == "deny"
+            assert code in decision["permissionDecisionReason"]
+            events = [{"tool_name": tool, "tool_call_id": call_id, "status": "FAILED"}]
+            mount.apply_denials(events)
+            event = normalize_tool_events(
+                events, request={"protocol_version": "1.5", "mcp_servers": []}
+            )[0]
+            assert event["status"] == "DENIED" and event["failure"]["code"] == code
+            assert "relative_path" in event["failure"]["safe_message"]
+            assert "private" not in str((decision, event))
+            assert "knowledge_" not in str((decision, event))
+        assert not mount.pending and not mount.evidence
+        assert mount.answers.qualify("合成附件摘要") == "合成附件摘要"
+        search_code(mount.answers)
+        denial = await before(
+            {"tool_name": "Glob", "tool_input": {"pattern": "*.cpp"}}, "src", None
+        )
+        assert "CODE_READ_GRANT_REQUIRED" in str(denial)
+        assert "未能核验" in mount.answers.qualify("合成代码结论")
+
+    try:
+        asyncio.run(run())
+    finally:
+        sandbox.cleanup()
+
+
 @pytest.mark.parametrize("path", [None, ".", "src", "source/src", "sandbox", "alias"])
 def test_ungranted_investigation_is_denied_and_corrected_once(tmp_path, path):
     sandbox = JobSandboxManager(tmp_path / "sandboxes").create("recover-test")
