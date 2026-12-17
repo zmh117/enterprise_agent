@@ -1116,6 +1116,50 @@ services:
     <<: *file-processing-worker-service
 
   # 知识服务与平台共用主部署入口；数据卷必须预先明确绑定。
+  # 仅供受信内网显式启用。原生 HTTP 无鉴权，可读写及删除共享 Qdrant 数据。
+  knowledge-http:
+    profiles: ["knowledge-http"]
+    image: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    user: "101:101"
+    read_only: true
+    tmpfs:
+      - /tmp:size=1m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    ports:
+      - "${KNOWLEDGE_HTTP_BIND:-127.0.0.1}:16333:16333"
+      - "${KNOWLEDGE_HTTP_BIND:-127.0.0.1}:18096:18096"
+      - "${KNOWLEDGE_HTTP_BIND:-127.0.0.1}:18097:18097"
+    volumes:
+      - type: bind
+        source: ./knowledge/http.nginx.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - knowledge-managed
+      - knowledge-http-edge
+    depends_on:
+      knowledge-qdrant:
+        condition: service_started
+      knowledge-embedding:
+        condition: service_healthy
+      knowledge-embedding-online:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          wget -q -T 2 -O /dev/null http://127.0.0.1:16333/readyz &&
+          wget -q -T 2 -O /dev/null http://127.0.0.1:18096/ready &&
+          wget -q -T 2 -O /dev/null http://127.0.0.1:18097/ready
+      interval: 15s
+      timeout: 8s
+      retries: 3
+      start_period: 10s
   knowledge-embedding:
     image: enterprise-agent/knowledge-embedding:local
     build:
@@ -1688,6 +1732,7 @@ networks:
   knowledge-managed:
     internal: true
     name: ${KNOWLEDGE_CONTENT_NETWORK:-${COMPOSE_PROJECT_NAME}_knowledge_managed}
+  knowledge-http-edge: {}
   agent-runtime-control:
     internal: true
   document-processing:

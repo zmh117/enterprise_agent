@@ -60,7 +60,70 @@ docker compose -f docker-compose.yml run --rm --no-deps knowledge-ops python -m 
 
 模型服务只连接内部 `knowledge-managed` 网络，模型卷只读，运行时禁止下载。准备任务使用固定模型校验和外联网络。API 与 ONES MCP 接入内容网络；Knowledge MCP 只挂载公开 JWKS 与自己的 bootstrap，不持有平台签名私钥、Master Key 或 ONES 凭据。
 
-Qdrant 默认仅发布 `127.0.0.1:6333`。确需可信局域网访问时显式设置 `KNOWLEDGE_QDRANT_BIND` 并限制来源；直连 Qdrant 不经过平台用户授权。内部服务继续使用 `http://knowledge-qdrant:6333`。
+Qdrant 默认仅发布 `127.0.0.1:6333`。内部服务继续使用 `http://knowledge-qdrant:6333`。下述共享方式保留原绑定，无需修改 `KNOWLEDGE_QDRANT_BIND`。
+
+## 其他项目通过内网调用 Qdrant 和 Embedding
+
+**仅适用于受信网络。** 共享端口使用明文 HTTP，无鉴权、无来源 IP 限制。任何能连接的客户端都能读取、改写和删除整个 Qdrant 实例的数据，也能占用推理资源。不要将端口转发到公网。建议各项目使用自己的集合名，避开平台的 `knowledge_` 和 `code_answers_` 前缀。命名约定不能隔离权限。接口不提供平台 PostgreSQL 正文、用户权限或知识库检索流程。
+
+共享默认关闭。在已有知识服务正常运行的主机上，从仓库根目录执行以下命令，将示例地址换成**服务端的内网 IPv4**。该地址决定在哪个网卡上监听，不限制客户端 IP。
+
+```sh
+KNOWLEDGE_HTTP_BIND=192.0.2.10 docker compose --profile knowledge-http up -d --no-deps --wait knowledge-http
+```
+
+如需随常规部署启动，在部署配置中设置 `KNOWLEDGE_HTTP_BIND` 并把 `knowledge-http` 加入 `COMPOSE_PROFILES`。省略绑定地址时仅监听本机回环。主机内网地址更换后用新地址重新执行启动命令。
+
+| 用途 | HTTP 地址示例 | 接口 |
+| --- | --- | --- |
+| Qdrant 原生 REST | `http://192.0.2.10:16333` | `GET /readyz`、`/collections/...`。客户端使用 HTTP，关闭 gRPC |
+| 批量建索引 | `http://192.0.2.10:18096` | `GET /ready`、`GET /profile`、`POST /tokenize`、`POST /embed` |
+| 在线查询向量 | `http://192.0.2.10:18097` | 与建索引接口相同，使用独立推理队列 |
+
+两个推理入口都使用本项目的 BGE-M3 HTTP 格式。先读 `/profile`，再提交 `texts` 和返回的 `profile_hash`，每条文本得到一个 1024 维向量。每批最多 8 条，每条最多 4096 个 token，编码合计最多 8192 个 token，请求体上限 256 KiB。收到 429 时降低并发并退避。
+
+在客户端用 Python 3 验证三个地址，替换示例 IP 即可。示例只读取 Qdrant 就绪状态，向模型发送合成文本。
+
+```python
+import json
+from urllib.request import ProxyHandler, Request, build_opener
+
+host = "192.0.2.10"
+http = build_opener(ProxyHandler({}))
+with http.open(f"http://{host}:16333/readyz", timeout=5) as response:
+    print("Qdrant", response.status)
+
+for port in (18096, 18097):
+    base = f"http://{host}:{port}"
+    with http.open(base + "/profile", timeout=5) as response:
+        profile_hash = json.load(response)["profile_hash"]
+    body = json.dumps({"texts": ["向量连通性测试"], "profile_hash": profile_hash}).encode()
+    request = Request(base + "/embed", data=body, headers={"Content-Type": "application/json"})
+    with http.open(request, timeout=60) as response:
+        vector = json.load(response)["vectors"][0]
+        assert len(vector) == 1024
+        print(port, "向量维度", len(vector))
+```
+
+### 同一 Docker 主机上的其他项目
+
+如果宿主机可以直连，容器使用内网 IP 却超时，先检查 Docker 网段与局域网是否重叠。同机客户端可直接加入共享入口的专用网络，再将上例的 `host` 改成 `knowledge-http`，三个端口不变。无需将客户端接入包含数据库的 `knowledge-managed` 网络。
+
+以下配置添加到客户端的 Compose，保留原有网络，把 `enterprise_agent` 替换为服务端实际的 Compose 项目名。
+
+```yaml
+services:
+  client:
+    networks: [default, vectors]
+networks:
+  vectors:
+    external: true
+    name: enterprise_agent_knowledge-http-edge
+```
+
+### 停止共享
+
+单独关闭入口可执行 `docker compose --profile knowledge-http stop knowledge-http`。如有持久配置，同时从 `COMPOSE_PROFILES` 移除该项。此操作保留内部服务及所有数据卷。网页停止知识服务后入口无法转发到已停的服务，重新启动上游后会重新解析容器地址。
 
 ## Web 配置独立内容存储
 

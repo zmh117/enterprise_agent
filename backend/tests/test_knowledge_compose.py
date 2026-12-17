@@ -215,6 +215,36 @@ def test_model_endpoint_only_reaches_prepare_jobs(compose_cli):
         assert set(service["networks"]) == {"knowledge-managed"}
 
 
+def test_shared_http_is_opt_in_and_only_publishes_fixed_vector_services(compose_cli):
+    assert "knowledge-http" not in render(compose_cli)["services"]
+    for bind in ("127.0.0.1", "192.0.2.10"):
+        variables = {} if bind == "127.0.0.1" else {"KNOWLEDGE_HTTP_BIND": bind}
+        config = render(compose_cli, profiles=("knowledge-http",), **variables)
+        service = config["services"]["knowledge-http"]
+        assert {(p["host_ip"], p["published"], p["target"]) for p in service["ports"]} == {
+            (bind, str(port), port) for port in (16333, 18096, 18097)
+        }
+        assert set(service["networks"]) == {"knowledge-managed", "knowledge-http-edge"}
+        assert service["read_only"] and service["user"] == "101:101"
+        assert service["cap_drop"] == ["ALL"] and not service.get("secrets")
+        assert len(service["volumes"]) == 1
+        mount = service["volumes"][0]
+        assert mount["source"] == str(ROOT / "knowledge/http.nginx.conf")
+        assert mount["read_only"] and not mount["bind"]["create_host_path"]
+        for model in ("knowledge-embedding", "knowledge-embedding-online"):
+            assert set(config["services"][model]["networks"]) == {"knowledge-managed"}
+            assert not config["services"][model].get("ports")
+        assert config["services"]["knowledge-qdrant"]["ports"][0]["host_ip"] == "127.0.0.1"
+
+    routes = (ROOT / "knowledge/http.nginx.conf").read_text()
+    for port, target in (
+        (16333, "knowledge-qdrant:6333"),
+        (18096, "knowledge-embedding:8096"),
+        (18097, "knowledge-embedding-online:8096"),
+    ):
+        assert f"{port} {target};" in routes
+
+
 @pytest.mark.parametrize("name", ["", "existing-code-volume"])
 def test_code_volume_name_is_shared_across_host_and_controller_rendering(compose_cli, name):
     config = render(
