@@ -63,6 +63,8 @@ CODE_USAGE = (
     "update 只改受管本地工作副本，save 只保存经验证的派生答案；二者按已发布来源授权自动执行，"
     "不需要业务修改确认卡。代码知识工具不提供 SVN commit/merge/revert/switch、任意 Shell 或 SQL 执行能力。"
     "单次 MCP 调用总预算最多 360 秒，并受原任务剩余时间限制；后台操作也不得延长原任务截止。"
+    "CODE_SOURCE_TARGET_NOT_FOUND 仅表示指定目标未找到，在原授权内更正路径，保留证据。"
+    "源码调查终止后停止读取、重新申请和保存，交付已获准核实的事实，列出未知，不能将保存请求当成保存成功。"
     "目录忙说明暂时无法核验，不新建模型任务。" + CODE_ANSWER_PRESENTATION_INSTRUCTIONS
 )
 

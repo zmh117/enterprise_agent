@@ -30,7 +30,7 @@ _SCHEMA = """
 CREATE TABLE index_metadata(identity TEXT,revision INTEGER,generation INTEGER,metadata_stamp TEXT,
                             files INTEGER,covered INTEGER,parsed INTEGER);
 CREATE TABLE source_files(id INTEGER PRIMARY KEY AUTOINCREMENT,path TEXT NOT NULL UNIQUE,
-    checksum TEXT,props BLOB,stamps TEXT,hash TEXT,encoding TEXT,nbytes INTEGER,skip TEXT,symbols INTEGER DEFAULT 0);
+    checksum TEXT,props BLOB,stamps TEXT,hash TEXT,encoding TEXT,nbytes INTEGER,skip TEXT,symbols INTEGER DEFAULT 0,han_pairs BLOB CHECK(han_pairs IS NULL OR length(han_pairs)=256));
 CREATE VIRTUAL TABLE source_fts USING fts5(x,content='',contentless_delete=1,
     detail=none,tokenize='trigram case_sensitive 1');
 CREATE TABLE source_symbols(file_id INTEGER,name TEXT,kind TEXT,scope TEXT,role TEXT,start INTEGER,end INTEGER);
@@ -121,8 +121,18 @@ def _index_file(
             _remove(db, prior.key)
         inserted = db.execute(
             """INSERT INTO source_files
-                (path,checksum,props,stamps,hash,encoding,nbytes,skip) VALUES(?,?,?,?,?,?,?,?)""",
-            (path, checksum, props, stamps, digest, encoding, len(raw), skip),
+                (path,checksum,props,stamps,hash,encoding,nbytes,skip,han_pairs) VALUES(?,?,?,?,?,?,?,?,?)""",
+            (
+                path,
+                checksum,
+                props,
+                stamps,
+                digest,
+                encoding,
+                len(raw),
+                skip,
+                None if skip else index.han_bitmap(raw.decode()),
+            ),
         ).lastrowid
         assert inserted
         key = inserted

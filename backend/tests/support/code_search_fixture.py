@@ -45,7 +45,7 @@ def make_reader(root: Path) -> CodeCheckoutReader:
     add_file(reader, "src/Review.cpp", "// review\n发布失败\nreturn reject;\n".encode())
     add_file(reader, "other/hidden.cpp", b"outside scope")
     (wc / "src/untracked.cpp").write_text("untracked needle")
-    return reader
+    return CodeCheckoutReader(root, reader.grant)
 
 
 def add_file(reader: CodeCheckoutReader, path: str, raw: bytes) -> None:

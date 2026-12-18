@@ -1,5 +1,6 @@
 """同一读取授权内的定位和证据提示。只影响下一步建议，不裁剪结果或限制后续工具。"""
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,8 @@ class CodeInvestigation:
         self._fallback_scopes: set[str] = set()
         self._last_route_turn = 0
         self._symbol_names: set[str] = set()
+        self._checked_names: set[str] = set()
+        self._definitions: set[str] = set()
         self._symbol_suggestions = 0
         self.symbol_unavailable = False
         self._search_count = 0
@@ -212,8 +215,54 @@ class CodeInvestigation:
         return hint
 
     def symbol_checked(self, name: str, *, unavailable: bool) -> None:
-        self._symbol_names.add(digest(name))
+        self._checked_names.add(digest(name))
         self.symbol_unavailable |= unavailable
+
+    def visible_call(self, text: str, turn: int, metrics: dict[str, int]) -> str:
+        """只采用完整的简单调用语句，不把代码或参数作为提示发送。"""
+        names = set()
+        for line in text.splitlines():
+            if any(c in line for c in ("//", "/*", "*/", chr(39), chr(34), chr(96), "#")):
+                continue
+            match = re.fullmatch(
+                r"\s*(?:return\s+|(?:\w+\s+)?\w+\s*=\s*)?(?:(?:\w+)(?:->|::|\.))*([A-Za-z_]\w{2,127})\s*\([^(){};]*\)\s*;?\s*",
+                line,
+            )
+            if match and match[1] not in {
+                "for",
+                "while",
+                "switch",
+                "catch",
+                "return",
+                "sizeof",
+                "throw",
+                "assert",
+                "elif",
+                "with",
+                "typeof",
+                "delete",
+                "new",
+                "static_assert",
+                "foreach",
+                "synchronized",
+                "using",
+                "lock",
+                "when",
+                "case",
+                "else",
+                "try",
+            }:
+                names.add(match[1])
+            elif definition := re.match(
+                r"^\s*(?:[\w:*&<>]+\s+)+(?:\w+::)*([A-Za-z_]\w*)\s*\([^;]*\)\s*(?:const\s*)?\{",
+                line,
+            ):
+                self._definitions.add(digest(definition[1]))
+            elif re.search(r"\b[A-Za-z_]\w*\s*\(", line):
+                return ""
+        if len(names) != 1:
+            return ""
+        return self.route_hint({}, metrics, 0, turn, symbol=names.pop())
 
     def route_hint(
         self,
@@ -235,6 +284,8 @@ class CodeInvestigation:
             and not covered
             and self._symbol_suggestions < 3
             and digest(symbol) not in self._symbol_names
+            and digest(symbol) not in self._checked_names
+            and digest(symbol) not in self._definitions
         ):
             self._symbol_names.add(digest(symbol))
             self._symbol_suggestions += 1

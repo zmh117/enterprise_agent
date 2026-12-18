@@ -544,3 +544,33 @@ def test_outcome_repair_audit_contains_only_host_counters(tmp_path):
         required=1, missing=1, corrections=1, corrected=1, rejected=1
     )
     assert "DO_NOT_COPY" not in json.dumps(audit)
+
+
+def test_source_filter_and_terminal_audit_are_safe(tmp_path):
+    from app.python_runtime.code_source_mount import CodeSourceMount
+
+    recorder = RunAuditRecorder(
+        replace(_context("synthetic"), retrieved_context={"code_source": {"job_id": "job"}}),
+        system_prompt="test",
+        raw_api_dir=tmp_path,
+        permission_snapshot={},
+    )
+    mount = CodeSourceMount(root=tmp_path, capability={}, check=lambda _: {})
+    recorder.audit["usage"]["source_termination"] = mount.termination
+    mount.terminate("CODE_CHECKOUT_DIRTY", "source")
+    mount.terminate("DO_NOT_COPY", "grant")
+    recorder.observe_code_tool_events(
+        [
+            dict(
+                tool_call_id="lookup",
+                tool_name="Grep",
+                status="SUCCEEDED",
+                source_metrics=dict(
+                    pair_considered=1, pair_used=1, output_truncated=0, query="DO_NOT_COPY"
+                ),
+            )
+        ]
+    )
+    assert recorder.audit["usage"]["source_termination"]["reason"] == "CODE_CHECKOUT_DIRTY"
+    assert recorder.audit["tool_executions"][0]["source_metrics"]["pair_used"] == 1
+    assert "DO_NOT_COPY" not in json.dumps(recorder.audit)

@@ -9,6 +9,30 @@ from jsonschema import Draft202012Validator
 from app.modules.knowledge.domain.code_operation_errors import CODE_OPERATION_MESSAGES
 from app.shared.knowledge_tool_contracts import KNOWLEDGE_TOOL_CONTRACTS
 
+SOURCE_STOP_REASONS = frozenset(
+    {
+        "CODE_SOURCE_GRANT_CHANGED",
+        "CODE_SOURCE_GRANT_DENIED",
+        "CODE_CHECKOUT_CHANGED",
+        "CODE_CHECKOUT_DIRTY",
+        "CODE_CHECKOUT_PRISTINE_CHANGED",
+        "CODE_CHECKOUT_SOURCE_MISMATCH",
+        "CODE_CHECKOUT_IDENTITY_CHANGED",
+        "CODE_CHECKOUT_PERMISSION_DENIED",
+        "CODE_CHECKOUT_METADATA_INVALID",
+        "CODE_CHECKOUT_FORMAT_UNSUPPORTED",
+        "code_source_changed",
+        "code_source_unreadable_or_link",
+        "CODE_AUTHORIZATION_CHANGED",
+        "CODE_EXECUTION_ENDED",
+        "CODE_READ_GRANT_EXPIRED",
+        "knowledge_search_budget_exhausted",
+        "knowledge_authorization_changed",
+        "runtime_timeout",
+        "runtime_cancelled",
+    }
+)
+
 
 MESSAGES = {
     **CODE_OPERATION_MESSAGES,
@@ -46,6 +70,9 @@ MESSAGES = {
     "CODE_EVIDENCE_SCOPE_MISMATCH": "证据与当前 SVN 版本或授权范围不一致",
     "CODE_ANSWER_IDENTITY_MISMATCH": "答案身份与当前问题、条件或来源不一致",
     "CODE_REVISION_CONFLICT": "答案已被更新，请重新核验当前修订，不能盲目覆盖",
+    "CODE_SOURCE_TARGET_NOT_FOUND": "授权范围内未找到指定目标。请核对路径，不要原样重试。",
+    "CODE_SOURCE_INVESTIGATION_STOPPED": "本次源码调查已停止，不再尝试读取或保存。",
+    "CODE_SOURCE_GRANT_CHANGED": "本次源码读取授权已变化。",
     "CODE_SOURCE_GRANT_DENIED": "源码读取授权校验失败，不能保存本次结论",
     "CODE_GRANT_REQUEST_INVALID": "源码读取授权请求无效",
 }

@@ -335,6 +335,8 @@ async def _source_file_input(
             mount.pending[call_id]["glob_turn"] = turn
         elif name == "Grep":
             mount.pending[call_id]["grep_turn"] = turn
+        elif name == "Read":
+            mount.pending[call_id]["read_turn"] = turn
         return updated
     # 混合任务尚未开始源码调查时，让沙盒拒绝空路径并给出文件指引。
     # 显式源码路径已由上方的挂载守卫处理。
@@ -417,7 +419,7 @@ def _source_tool_denial(
     )
     failure = code_tool_failure(code, getattr(exc, "location", ""))
     mount.record_denial(call_id, failure["code"], getattr(exc, "location", ""))
-    message = failure["safe_message"]
+    message = mount.feedback(code, failure["safe_message"])
     if name == "Glob" and code in {
         "CODE_SOURCE_DIRECTORY_REQUIRED",
         "CODE_SOURCE_GLOB_DIRECTORY_REQUIRED",

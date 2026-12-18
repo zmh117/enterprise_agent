@@ -125,9 +125,69 @@ class CodeCheckoutReader:
         self.root = root / code_path(grant["directory"])
         self.identity = CheckoutIdentity(self.root, grant["physical_key"])
         self._identity()
+        # 缺项只有在获权时的工作副本元数据仍然有效时才可能是输入错误。
+        self._admission_stamp = stamp_beneath(self.root, ".svn/wc.db")
 
     def _identity(self) -> None:
         self.identity.check()
+
+    def check_target(self, path: str) -> None:
+        """只检查显式工具目标。内部枚举、索引候选和证据复验始终严格检查。"""
+        if not path or not path_in_scope(path, self.grant["allowed_paths"]):
+            return  # 搜索父目录和未授权路径仍由 tracked 的原有范围规则处理。
+        parts = code_path(path).split("/")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            parent = os.open(self.root, flags)
+            try:
+                for index, part in enumerate(parts):
+                    try:
+                        entry = os.stat(part, dir_fd=parent, follow_symlinks=False)
+                    except FileNotFoundError:
+                        self._confirm_absence(parts[: index + 1], parent)
+                        raise CodeKnowledgeError("CODE_SOURCE_TARGET_NOT_FOUND") from None
+                    if stat.S_ISLNK(entry.st_mode):
+                        raise CodeKnowledgeError("CODE_SOURCE_PATH_DENIED")
+                    if index < len(parts) - 1:
+                        child = os.open(part, flags, dir_fd=parent)
+                        os.close(parent)
+                        parent = child
+            finally:
+                os.close(parent)
+        except OSError:
+            raise CodeKnowledgeError("CODE_CHECKOUT_CHANGED") from None
+
+    def _confirm_absence(self, parts: list[str], parent: int) -> None:
+        prefix = "/".join(parts)
+        roots = (*self.grant["allowed_paths"], *self.grant.get("selected_paths", []))
+        if any(p == prefix or p.startswith(prefix + "/") for p in roots):
+            raise CodeKnowledgeError("CODE_CHECKOUT_DIRTY")
+        if stamp_beneath(self.root, ".svn/wc.db") != self._admission_stamp:
+            raise CodeKnowledgeError("CODE_CHECKOUT_CHANGED")
+        before = file_stamp(os.fstat(parent))
+        with self._metadata() as db:
+            for end in range(len(parts)):
+                self.tracked("/".join(parts[:end]), directory=True, search_parent=True, metadata=db)
+            for table in ("NODES", "ACTUAL_NODE"):
+                found = db.execute(
+                    f"SELECT 1 FROM {table} WHERE local_relpath=? OR "
+                    "(local_relpath>=? AND local_relpath<?) LIMIT 1",
+                    (prefix, prefix + "/", prefix + "0"),
+                ).fetchone()
+                if found:
+                    raise CodeKnowledgeError("CODE_CHECKOUT_DIRTY")
+        # 退出只读事务并完成身份复核后再报告可纠正的错误。
+        if (
+            stamp_beneath(self.root, ".svn/wc.db") != self._admission_stamp
+            or before != file_stamp(os.fstat(parent))
+            or before != file_stamp(self.root.joinpath(*parts[:-1]).lstat())
+        ):
+            raise CodeKnowledgeError("CODE_CHECKOUT_CHANGED")
+        try:
+            os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        raise CodeKnowledgeError("CODE_CHECKOUT_CHANGED")
 
     @contextmanager
     def _metadata(self, *, search: bool = False) -> Iterator[sqlite3.Connection]:

@@ -6,7 +6,7 @@ from app.modules.knowledge.infrastructure.code_checkout_store import json_value
 from app.modules.knowledge.infrastructure.storage import table
 from app.modules.knowledge.domain.normalization import canonical_json
 from app.shared.database import Database
-from app.shared.knowledge_tool_errors import knowledge_failure
+from app.shared.knowledge_tool_errors import knowledge_failure, SOURCE_STOP_REASONS
 from app.shared.tool_response_summary import tool_response_summary
 
 
@@ -35,6 +35,15 @@ def record_save_outcomes(db: Database, job_id: str, invocation_id: str) -> None:
             grouped.setdefault(identifier, []).append(call)
         else:
             unlinked += 1
+    audit = (
+        db.execute_one(
+            "SELECT usage_json FROM agent_run_audit WHERE job_id=? AND invocation_id=?",
+            (job_id, invocation_id),
+        )
+        if len(analyses) == 1
+        else None
+    )
+    terminal = _local_stop(json_value(audit["usage_json"])) if audit else None
     for analysis in analyses:
         admitted = bool(
             db.execute_one(
@@ -45,6 +54,8 @@ def record_save_outcomes(db: Database, job_id: str, invocation_id: str) -> None:
             )
         )
         outcome = _outcome(analysis, grouped.get(analysis["id"], []), admitted=admitted)
+        if terminal:
+            outcome["local_termination"] = terminal
         outcome["unlinked_invocation_attempts"] = unlinked
         outcome["attempts_truncated"] = len(dispatched) > 1000
         if (unlinked or len(dispatched) > 1000) and outcome["state"] in {
@@ -58,6 +69,22 @@ def record_save_outcomes(db: Database, job_id: str, invocation_id: str) -> None:
             f"UPDATE {table(db, 'code_analysis')} SET report_json=? WHERE id=?",
             (canonical_json(report), analysis["id"]),
         )
+
+
+def _local_stop(usage: Any) -> dict[str, Any] | None:
+    stop = usage.get("source_termination") if isinstance(usage, dict) else None
+    if not isinstance(stop, dict):
+        return None
+    code = stop.get("reason")
+    count = stop.get("local_save_denials")
+    if (
+        not isinstance(code, str)
+        or code not in SOURCE_STOP_REASONS
+        or type(count) is not int
+        or not 0 <= count <= 1000
+    ):
+        return None
+    return {"reason": code, "save_denials": count}
 
 
 def _outcome(

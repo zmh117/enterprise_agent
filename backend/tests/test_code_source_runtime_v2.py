@@ -203,7 +203,10 @@ def mount(tmp_path):
     }
     mount.grant = grant
     mount.reader = SimpleNamespace(
-        root=root, read=lambda *args: proof(), tracked=lambda *a, **kw: {}
+        root=root,
+        read=lambda *args: proof(),
+        tracked=lambda *a, **kw: {},
+        check_target=lambda path: None,
     )
     return mount, calls
 
@@ -543,3 +546,28 @@ def test_recovery_is_scoped_to_completed_parent_reads(tmp_path, change):
         asyncio.run(run())
     finally:
         sandbox.cleanup()
+
+
+def test_changed_versioned_file_stops_investigation(tmp_path):
+    from backend.tests.support.code_search_fixture import make_reader
+    from app.python_runtime.job_sandbox import JobSandboxManager
+
+    reader = make_reader(tmp_path / "src")
+    mount = CodeSourceMount(
+        root=tmp_path / "src", capability={}, check=lambda _: deepcopy(reader.grant)
+    )
+    mount.reader, mount.grant = reader, reader.grant
+    mount.sandbox = JobSandboxManager(tmp_path / "jobs").create("changed")
+    (reader.root / "src/Review.cpp").write_text("local edit")
+
+    async def run():
+        try:
+            with pytest.raises(CodeKnowledgeError, match="CODE_CHECKOUT_DIRTY"):
+                await mount.before_native(
+                    "Grep", dict(path="source/src/Review.cpp", pattern="ab"), "changed"
+                )
+            assert mount.closing and mount.answers.unavailable and not mount.pending
+        finally:
+            mount.sandbox.cleanup()
+
+    asyncio.run(run())

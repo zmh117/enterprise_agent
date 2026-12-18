@@ -90,7 +90,7 @@ def test_save_failure_preserves_known_code_without_private_text(where):
 
         if where == "source_guard":
             client.source_guard = SimpleNamespace(
-                before_mcp=before, answers=CodeAnswerFinalization()
+                before_mcp=before, answers=CodeAnswerFinalization(), grant=None, termination={}
             )
         else:
 

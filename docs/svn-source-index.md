@@ -57,8 +57,8 @@ docker compose exec -T knowledge-sync python -m app.cli.rebuild_source_index \
 ## 故障与回滚
 
 - 受管检出或补建最多给构建 180 秒，问答切版最多 10 秒，在线操作另外预留 5 秒给收尾。单个构建进程内限一个构建，成品上限 1 GiB，开始时需至少 1.5 GiB 可用空间。旧成品和新暂存会短时共存。未通过摘要、格式、物理身份、范围、版本或代次检查的索引不参与筛选。下一次独占操作回收孤立成品。退役按 checkout 身份回收。
-- 仅在大小写敏感、每支都有至少三个连续必含字符时筛选。除原有字面量外，支持最多 8 个顶层备选的标识符、限定名、词边界、首尾锚和调用左括号，例如 `\bFinalizeOrder\s*\(`。候选仍用原查询核验。任一支不安全时整条回退。未覆盖文件交原扫描处理。单文件、小范围、高频、复杂正则等回到原扫描。数字审计中 `index_fallback` 的 1 表示表达式不适用，2 表示缺摘要，3 表示范围或命中比例不适合，4 表示索引不可用或超时。区分 `index_excluded` 与进程内缓存 `reused_files`。被排除的文件仍验证工作文件和 SVN 基准文件状态。源码冲突或撤权必须停止。
-- 在 `source_metrics` 中，`pattern_kind` 为 1 表示字面量，2 表示受支持的正则子集。`pattern_fallback` 为 1 表示忽略大小写，2 表示存在短词，3 表示不在支持的语法内。它描述表达式，真实使用与回退仍看 `index_used` 和 `index_fallback`。未用索引且实际扫描至少 512 个文件时，同范围同原因只提示一次，`broad_hint=1` 表示已提示。对比 `scanned_files`、`scan_bytes`、`prepare_ms` 和 `lock_wait_ms`，并发时按调用时间区间取并集。
+- 仅在大小写敏感、每支都有至少三个连续必含字符或整条为安全字面量且短支均为普通汉字双字时筛选。除原有字面量外，支持最多 8 个顶层备选的标识符、限定名、词边界、首尾锚和调用左括号，例如 `\bFinalizeOrder\s*\(`。候选仍用原查询核验。任一支不安全时整条回退。未覆盖文件交原扫描处理。单文件、小范围、高频、复杂正则等回到原扫描。数字审计中 `index_fallback` 的 1 表示表达式不适用，2 表示缺摘要，3 表示范围或命中比例不适合，4 表示索引不可用或超时。区分 `index_excluded` 与进程内缓存 `reused_files`。被排除的文件仍验证工作文件和 SVN 基准文件状态。源码冲突或撤权必须停止。
+- 在 `source_metrics` 中，`pattern_kind` 为 1 表示字面量，2 表示受支持的正则子集。`pattern_fallback` 为 1 表示忽略大小写，2 表示存在不适用的短词，3 表示不在支持的语法内。它描述表达式，真实使用与回退仍看 `index_used` 和 `index_fallback`。未用索引且实际扫描至少 512 个文件时，同范围同原因只提示一次，`broad_hint=1` 表示已提示。对比 `scanned_files`、`scan_bytes`、`prepare_ms` 和 `lock_wait_ms`，并发时按调用时间区间取并集。
 - 主执行可用 `lookup_source_symbol` 查精确名称，可选作用域与授权相对路径。最多返回 32 个候选，标注覆盖和截断。首版解析 C/C++ 和 JavaScript，Vue 保留全文检索。重载、声明、宏、虚调用及前后端关联均须查引用并 Read 原文。查不到或覆盖不全不能证明不存在。索引不能创建证据或代替业务复核。
 - 出现关键遗漏、越权、错误引用、无据结论或支持状态退化，立即停止放量。排空旧执行后持久化 `CODE_SOURCE_INDEX_ENABLED=false`，重新创建同步服务和两个 Runtime，恢复上一版发布合同并复测。无须删除索引、回退 SVN、清空知识或回退迁移。临时命令如下。
 
@@ -108,3 +108,19 @@ SOURCE_INDEX_COMPARE_BASELINE=1 sh scripts/verify_svn_source_index.sh
 ```
 
 两个 Runtime 先后读取同一重建后的临时卷。各自交替开关索引，关闭时只用于复核输出、定位和中止语义。比较开启时的首轮、后续 30 轮中位数及 P95。首轮使用新搜索会话，宿主文件缓存未强制清空。题目与必需证据见 `backend/tests/test_svn_source_index.py`，样本和结果见[原双索引隔离验证记录](../openspec/changes/index-svn-source-and-symbols/evidence.md)和[业务覆盖与检索隔离验证记录](../openspec/changes/preserve-business-coverage-and-accelerate-source-search/evidence.md)。
+
+### 定位错误与完整性异常
+
+仅在原授权和 SVN 元数据基准稳定、父链正常、目标在磁盘与工作副本均不存在且没有孤立后代时，显式路径才返回 `CODE_SOURCE_TARGET_NOT_FOUND`。这次调用未搜索，不计作无命中。保留既有证据，在授权子目录核对文件名或用已知文本定位，再按返回路径 Read。首次提示附带纠错建议，同一授权重复错误只给简短提示。内部候选、复验、越权和链接没有这项例外。
+
+遇到受管文件缺失、未受管实体、内容差异或身份、元数据异常时停止本次调查。保留首个错误和已获准事实，未证实的条件标明未知，不继续读、重新申请或保存。管理员按原版本核验权限、目录身份、工作副本及同步记录。禁止自动清理、覆盖或重置现场目录。
+
+可在仓库根目录回放 `PYTHONPATH=backend .venv/bin/python -m pytest backend/tests/test_code_source_search.py backend/tests/test_code_source_runtime_v2.py backend/tests/test_svn_source_index.py -k 'mistyped or absence_requires or changed_versioned or navigation_to or missing_explicit'`。合成流程先读、两次错误定位、更正后再取证并按证据保存。
+
+### 格式 2 和符号选路
+
+每个受覆盖文件增加 256 字节相邻汉字对位图。仅大小写敏感的普通汉字双字字面量可排除候选，多选时与原有长词条件取并集。碰撞只多核查文件。单字、不受支持的模式、文件过少、命中过多或快照不可信时保留原扫描。文件戳变化后重新核验。查看 source_metrics 中的 pair_considered、pair_used、index_excluded、verified_files、reused_files、index_truncated（扫描提前停止）和 output_truncated（返回容量限制）。只按原模式判断命中。
+
+旧快照身份不匹配时自动回退，按上文授权补建命令为每个需要加速的空闲检出构建格式 2。回滚时成套恢复构建方、读取方和提示版本，按旧格式补建或关闭索引。不要强行修改已登记的摘要。使用 `SOURCE_INDEX_COMPARE_RECOVERY=1 sh scripts/verify_svn_source_index.sh` 对比预先标记为 recovery-base 的同版本构建方和读取方与 verify 镜像。新旧格式分别生成合成工作副本。
+
+核对主执行已验证 Read 中唯一明确的调用，或命中多个位置的精确限定名。仅需查定义时才优先使用符号工具。已知位置、查引用、只读分支、不可用或未授权不计机会。每轮最多一次提示，每个授权最多三次。按预标注可用机会分别记录提示、真实调用、匹配与首次有效 Read，不能将建议视作执行。无机会时首选率和定位耗时保留未验证。

@@ -312,6 +312,9 @@ class ClaudeSdkClient:
         if isinstance(sandbox.source_mount, CodeSourceMount) and knowledge is not None:
             review = CriticalReview(turn_budget, tool_call_budget, knowledge.deadline)
             sandbox.source_mount.critical_review = review
+            run_audit_recorder.audit["usage"]["source_termination"] = (
+                sandbox.source_mount.termination
+            )
             run_audit_recorder.audit["usage"]["source_navigation"] = (
                 sandbox.source_mount.navigation_metrics
             )

@@ -9,7 +9,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, TYPE_CHECKING, Protocol, TypeVar
-from threading import Event, Thread
+from threading import Event, Thread, Lock
 from uuid import uuid4
 from app.modules.knowledge.domain.normalization import digest
 from app.python_runtime.file_mcp_bridge import safe_meta
@@ -73,6 +73,10 @@ class CodeSourceMount:
         self.tool_denials: dict[str, tuple[str, str]] = {}
         self.condition = asyncio.Condition()
         self.closing = False
+        self.termination: dict[str, Any] = {}
+        self._terminal_lock = Lock()
+        self._terminal_sent = False
+        self._terminal_at = 0.0
         self.saved_analysis_id: str | None = None
         self.answers = CodeAnswerFinalization()
         self.critical_review: CriticalReview | None = None
@@ -80,9 +84,11 @@ class CodeSourceMount:
         self._monitor: Thread | None = None
         self.sandbox: JobSandbox | None = None
         self.navigation_metrics = {
+            "target_misses": 0,
             "guides": 0,
             "symbol_guides": 0,
             "symbol_suggestions": 0,
+            "read_symbol_suggestions": 0,
             "symbol_coverage_hints": 0,
             "resume_hints": 0,
             "glob_directory_denials": 0,
@@ -107,6 +113,7 @@ class CodeSourceMount:
         self.evidence: deque[str] = deque(maxlen=8)
         self.parallel: InvestigationBatch | None = None
         self.progress = CodeInvestigation()
+        self.miss_explained = False
         self.glob_example = ""
         self.symbol_enabled = False
         self.resume_pending = False
@@ -114,14 +121,13 @@ class CodeSourceMount:
     def start_monitor(self) -> None:
         def heartbeat() -> None:
             while not self._stop.wait(5):
-                if self.grant is not None:
+                if self.grant is not None and not self.termination:
                     try:
                         self.check(
                             {"action": "heartbeat", "analysis_id": self.grant["analysis_id"]}
                         )
                     except Exception:
-                        self.answers.unavailable = True
-                        self.closing = True
+                        self.terminate("CODE_SOURCE_GRANT_CHANGED", "heartbeat")
                         return
 
         self._monitor = Thread(target=heartbeat, name="code-read-lease", daemon=True)
@@ -167,19 +173,47 @@ class CodeSourceMount:
             raise CodeKnowledgeError("CODE_READ_GRANT_REQUIRED")
         return self.reader.root
 
+    def terminate(self, code: str, phase: str) -> None:
+        from app.shared.knowledge_tool_errors import SOURCE_STOP_REASONS
+
+        with self._terminal_lock:
+            if self.termination:
+                return
+            self._terminal_at = time.monotonic()
+            self.termination.update(
+                reason=code if code in SOURCE_STOP_REASONS else "CODE_SOURCE_GRANT_CHANGED",
+                phase=phase,
+                local_denials=0,
+                local_save_denials=0,
+                last_denial_ms=None,
+            )
+            self.closing = True
+            self.answers.unavailable = True
+            self.answers.missing_grant()
+
+    def require_active(self, *, save: bool = False) -> None:
+        if self.termination:
+            with self._terminal_lock:
+                self.termination["local_denials"] += 1
+                self.termination["local_save_denials"] += int(save)
+                self.termination["last_denial_ms"] = round(
+                    (time.monotonic() - self._terminal_at) * 1000
+                )
+            raise CodeKnowledgeError("CODE_SOURCE_INVESTIGATION_STOPPED")
+
     def _recheck(self) -> dict[str, Any]:
+        self.require_active()
         if self.grant is None:
             raise CodeKnowledgeError("CODE_READ_GRANT_REQUIRED")
         try:
             observed = self.check({"action": "grant", "analysis_id": self.grant["analysis_id"]})
         except Exception:
-            self.closing = True
-            self.answers.unavailable = True
+            self.terminate("CODE_SOURCE_GRANT_CHANGED", "grant")
             raise
         if observed != self.grant:
-            self.closing = True
-            self.answers.unavailable = True
+            self.terminate("CODE_SOURCE_GRANT_CHANGED", "grant")
             raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
+        self.require_active()
         return observed
 
     @staticmethod
@@ -228,6 +262,15 @@ class CodeSourceMount:
             raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
 
     async def mcp_context(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "knowledge_search" and not self.answers.unavailable:
+            guide = self.progress.take_mcp_hint(name, args)
+            if guide:
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": guide,
+                    }
+                }
         if not self.grant or self.closing or self.answers.unavailable:
             return {}
         hint = self.progress.take_mcp_hint(name, args)
@@ -308,12 +351,15 @@ class CodeSourceMount:
             if set(arguments) - {"file_path", "offset", "limit"}:
                 raise CodeKnowledgeError("CODE_SOURCE_READ_INVALID")
             start, limit = arguments.get("offset", 1), arguments.get("limit", 120)
+            self.reader.check_target(path)
             data = self.reader.read(path, start, limit)
             if observation is not None:
                 observation.update(path=path, data=data)
             return {"file_path": str(self.root / path), "offset": start, "limit": limit}
         if tool == "Grep":
-            return search_options(arguments) | {"path": path}
+            options = search_options(arguments)
+            self.reader.check_target(path)
+            return options | {"path": path}
         if set(arguments) - {"path", "pattern", "output_mode"}:
             raise CodeKnowledgeError("CODE_SOURCE_SEARCH_INVALID")
         pattern = arguments.get("pattern")
@@ -333,6 +379,7 @@ class CodeSourceMount:
             if not sep or any(c in prefix for c in "*?[]{}"):
                 raise CodeKnowledgeError("CODE_SOURCE_GLOB_DIRECTORY_REQUIRED")
             path, pattern = code_path(prefix), tail
+        self.reader.check_target(path)
         self.reader.tracked(path, directory=True)
         return {"path": str(self.root / path), "pattern": pattern}
 
@@ -348,6 +395,7 @@ class CodeSourceMount:
         if not isinstance(call_id, str) or not call_id:
             raise CodeKnowledgeError("CODE_SOURCE_CALL_ID_REQUIRED")
         async with self.condition:
+            self.require_active()
             if self.closing or call_id in self.pending or len(self.pending) >= 4:
                 raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
             self.pending[call_id] = {"tool": name}
@@ -362,10 +410,15 @@ class CodeSourceMount:
             if name == "Grep":
                 authorized = await self._prepare_search(authorized, call_id)
             async with self.condition:
+                self.require_active()
                 self.pending[call_id] = observed
             return authorized
-        except BaseException:
-            await self.failed(call_id)
+        except BaseException as exc:
+            try:
+                if isinstance(exc, CodeKnowledgeError):
+                    await self._source_error(exc)
+            finally:
+                await self.failed(call_id)
             raise
 
     async def failed(self, call_id: str) -> None:
@@ -402,11 +455,17 @@ class CodeSourceMount:
             raise CodeKnowledgeError("CODE_SOURCE_SEARCH_UNAVAILABLE")
         queued = time.monotonic()
         await self.search_lock.acquire()
+        try:
+            self.require_active()
+        except CodeKnowledgeError:
+            self.search_lock.release()
+            raise
         acquired = time.monotonic()
         self._metrics[call_id]["lock_wait_ms"] = round((acquired - queued) * 1000)
         cancelled = Event()
 
         def check_active() -> None:
+            self.require_active()
             if self.closing or cancelled.is_set():
                 raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
 
@@ -474,6 +533,7 @@ class CodeSourceMount:
                 result["hookSpecificOutput"]["additionalContext"] += _call_label(name, call_id)
                 if planner is not None:
                     result["hookSpecificOutput"]["additionalContext"] += planner.planning_hint()
+                self.require_active()
                 return result
             if name == "Read":
                 return await self._verified_read(call_id, observed, response, progress, evidence)
@@ -486,6 +546,7 @@ class CodeSourceMount:
                 if not isinstance(path, str) or not path.startswith(str(self.root) + "/"):
                     raise CodeKnowledgeError("CODE_SOURCE_PATH_DENIED")
                 await _tracked_io(self.reader.tracked, path[len(str(self.root)) + 1 :])
+            self.require_active()
             turn = observed.get("glob_turn", 0)
             if 0 < progress.last_glob_turn < turn:
                 self.navigation_metrics["glob_later_corrected"] += 1
@@ -525,6 +586,7 @@ class CodeSourceMount:
             raise CodeKnowledgeError("CODE_CHECKOUT_CHANGED")
         proof = {k: v for k, v in data.items() if k != "text"}
         proof.update(kind="file_read", relative_path=observed["path"], tool_call_id=call_id)
+        self.require_active()
         recorded = await _tracked_io(
             self.check,
             {
@@ -533,6 +595,22 @@ class CodeSourceMount:
                 "evidence": proof,
             },
         )
+        self.require_active()
+        hint = ""
+        if (
+            evidence is None
+            and progress is self.progress
+            and self.symbol_enabled
+            and code_source_index.enabled()
+            and self.grant.get("source_index_sha256")
+            and not self.closing
+        ):
+            hint = progress.visible_call(
+                data["text"], observed.get("read_turn", 0), self._metrics[call_id]
+            )
+            if hint:
+                self.navigation_metrics["symbol_suggestions"] += 1
+                self.navigation_metrics["read_symbol_suggestions"] += 1
         label = json.dumps("source/" + observed["path"], ensure_ascii=False)
         if len(label) > 180:
             label = "（文件名过长，省略）"
@@ -575,6 +653,7 @@ class CodeSourceMount:
                     recorded["evidence_id"],
                     metrics=self._metrics[call_id],
                 )
+                + hint
                 + (planner.planning_hint() if planner is not None else ""),
             }
         }
@@ -584,6 +663,7 @@ class CodeSourceMount:
     ) -> dict[str, Any]:
         started = time.monotonic()
         async with self.condition:
+            self.require_active()
             if (
                 self.closing
                 or self.reader is None
@@ -622,7 +702,7 @@ class CodeSourceMount:
             raise
         except CodeKnowledgeError as exc:
             metrics["failed"] += 1
-            self._stop_on_integrity_failure(exc)
+            await self._source_error(exc)
             raise
         finally:
             metrics["duration_ms"] += round((time.monotonic() - started) * 1000)
@@ -630,14 +710,38 @@ class CodeSourceMount:
                 self.pending.pop(call_id, None)
                 self.condition.notify_all()
 
+    async def _source_error(self, exc: CodeKnowledgeError) -> None:
+        if exc.code == "CODE_SOURCE_TARGET_NOT_FOUND":
+            await _tracked_io(self._recheck)
+            self.navigation_metrics["target_misses"] += 1
+        self._stop_on_integrity_failure(exc)
+
+    def feedback(self, code: str, message: str) -> str:
+        if self.termination:
+            reason = self.termination["reason"]
+            if self._terminal_sent:
+                return f"本次调查已停止（{reason}）。"
+            self._terminal_sent = True
+            return f"{message}（{reason}）。停止本次源码调查，不再读取、重申请或保存。仅交付已获准核实的事实，列出未确认项。"
+        if code == "CODE_SOURCE_TARGET_NOT_FOUND":
+            if self.miss_explained:
+                return "授权范围内未找到指定目标。"
+            self.miss_explained = True
+        return message
+
     def _stop_on_integrity_failure(self, exc: CodeKnowledgeError) -> None:
         if exc.code.startswith(
             ("CODE_CHECKOUT_", "code_source_changed", "code_source_unreadable_or_link")
         ):
-            self.closing = True
-            self.answers.unavailable = True
+            self.terminate(exc.code, "source")
 
     async def before_mcp(self, name: str, arguments: dict[str, Any]) -> None:
+        if (
+            name.startswith("knowledge_svn_")
+            or name in {"knowledge_get_source_operation", "knowledge_save_code_answer"}
+            or (name == "knowledge_search" and "svn_revision" in arguments)
+        ):
+            self.require_active(save=name == "knowledge_save_code_answer")
         if self.parallel is not None and self.parallel.active:
             raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
         if (
@@ -670,12 +774,15 @@ class CodeSourceMount:
             self.answers.check_coverage(arguments)
             self.closing = True
             await self.condition.wait_for(lambda: not self.pending)
+            self.require_active(save=True)
             if self.answers.unavailable:
                 raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
         while True:
+            self.require_active(save=True)
             result = await asyncio.to_thread(
                 self.check, {"action": "quiesce", "analysis_id": arguments["analysis_id"]}
             )
+            self.require_active(save=True)
             if result.get("state") != "draining":
                 break
             await asyncio.sleep(0.1)
@@ -684,47 +791,13 @@ class CodeSourceMount:
         if result.is_error or not isinstance(result.structured_content, dict):
             return result
         value = result.structured_content
+        if name.startswith("knowledge_svn_") or name == "knowledge_get_source_operation":
+            self.require_active()
         self.answers.observe(name, arguments, value)
         access = value.get("source_access")
         if isinstance(access, dict):
-            grant = await asyncio.to_thread(
-                self.check, {"action": "grant", "analysis_id": access["analysis_id"]}
-            )
-            if grant["capability_hash"] != self.capability["capability_hash"]:
-                raise CodeKnowledgeError("CODE_SOURCE_CAPABILITY_CHANGED")
-            if any(
-                access[k] != grant[k]
-                for k in (
-                    "analysis_id",
-                    "source_id",
-                    "checkout_id",
-                    "revision",
-                    "generation",
-                    "directory",
-                    "allowed_paths",
-                )
-            ):
-                raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
-            if self.closing or self.answers.unavailable:
-                raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
-            if self.reader is None or grant != self.grant:
-                if self.pending:
-                    raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
-                reader = CodeCheckoutReader(self.volume_root, grant)
-                example = await _tracked_io(self._glob_example, reader)
-                if self.closing or self.answers.unavailable or self.pending:
-                    raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
-                self.reader = reader
-                self.glob_example = example
-                self.evidence.clear()
-                self.progress = CodeInvestigation()
-                self.symbol_enabled = False
-                self.resume_pending = False
-            else:
-                self.reader.identity.check()
-                # 等价授权无需更换对象，在途提示仍以原授权身份复核。
-                grant = self.grant
-            self.grant = grant
+            await self._install_access(access)
+            assert self.reader is not None
             # Tell the model the container-local root after host validation.
             value["source_access"] = {**access, "directory": str(self.reader.root)}
         if (
@@ -750,6 +823,7 @@ class CodeSourceMount:
                     },
                 },
             )
+            self.require_active()
             value["evidence_id"] = proof["evidence_id"]
             self.evidence.append(proof["evidence_id"])
         if name == "knowledge_save_code_answer" and value.get("saved"):
@@ -762,3 +836,45 @@ class CodeSourceMount:
             self.progress = CodeInvestigation()
             self.resume_pending = False
         return result
+
+    async def _install_access(self, access: dict[str, Any]) -> None:
+        grant = await asyncio.to_thread(
+            self.check, {"action": "grant", "analysis_id": access["analysis_id"]}
+        )
+        if grant["capability_hash"] != self.capability["capability_hash"]:
+            raise CodeKnowledgeError("CODE_SOURCE_CAPABILITY_CHANGED")
+        if any(
+            access[k] != grant[k]
+            for k in (
+                "analysis_id",
+                "source_id",
+                "checkout_id",
+                "revision",
+                "generation",
+                "directory",
+                "allowed_paths",
+            )
+        ):
+            raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
+        if self.closing or self.answers.unavailable:
+            raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
+        if self.reader is None or grant != self.grant:
+            if self.pending:
+                raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
+            reader = CodeCheckoutReader(self.volume_root, grant)
+            example = await _tracked_io(self._glob_example, reader)
+            if self.closing or self.answers.unavailable or self.pending:
+                raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
+            self.require_active()
+            self.reader = reader
+            self.miss_explained = False
+            self.glob_example = example
+            self.evidence.clear()
+            self.progress = CodeInvestigation()
+            self.symbol_enabled = False
+            self.resume_pending = False
+        else:
+            self.reader.identity.check()
+            # 等价授权无需更换对象，在途提示仍以原授权身份复核。
+            grant = self.grant
+        self.grant = grant

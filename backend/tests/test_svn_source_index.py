@@ -194,11 +194,11 @@ def test_match_control(indexed, pattern, expected):
 @pytest.mark.parametrize(
     "pattern,opts",
     [
-        ("称重|strictMode", {}),
+        ("称|strictMode", {}),
         ("a.c.pt", {}),
         ("ACCEPT", {"-i": True}),
         ("common", {}),
-        ("发布", {}),
+        ("发", {}),
     ],
 )
 def test_fallback_equal(indexed, pattern, opts, monkeypatch):
@@ -873,6 +873,13 @@ async def _navigation_sequence(indexed, monkeypatch, mode, complete=False):
         await _navigate_symbols(tool, client, mode, scope, proofs)
         save["result"]["coverage"]["outcome_claims"] = {target: None}
         await _read_rule(pre, hooks, "entry")
+        for i in range(2):
+            denial = await pre(
+                "Glob", f"mistake-{i}", {"pattern": "*.cpp", "path": "source/src/missing"}
+            )
+            reason = denial["permissionDecisionReason"]
+            assert "CODE_SOURCE_TARGET_NOT_FOUND" in reason and ("核对路径" in reason) == (not i)
+            assert len(proofs) == 1 and mount.evidence and not mount.closing
         await _recover_and_search(pre, hooks, reader, mount, mode, proofs)
         save["result"].update(
             support_status="partial", unknowns=[{"critical": True, "reason": target + "未核验"}]
@@ -903,7 +910,7 @@ async def _navigation_sequence(indexed, monkeypatch, mode, complete=False):
         )
         assert mount.answers.coverage_metrics["required"] == 1
         assert not mount.pending and mount.grant is None and not mount.evidence
-        assert budget.attempted == 10 + int(client.symbol_enabled)
+        assert budget.attempted == 12 + int(client.symbol_enabled)
     finally:
         await client.close()
 
@@ -926,6 +933,10 @@ def test_navigation_to_verified_save_after_review(indexed, monkeypatch):
     "pattern,expected",
     [
         (r"\bsubmitWeight\s*\(", {"actions.js": [1]}),
+        ("称重", {"Weight.cpp": [2], "view.vue": [1]}),
+        ("重超", {"Weight.cpp": [2]}),
+        ("发布", {"Review.cpp": [2], "订单.cpp": [2]}),
+        ("称重|strictMode", {"Weight.cpp": [2], "view.vue": [1]}),
         (r"Weight::accept\(", {"Weight.cpp": [1]}),
         (r"api\.accept\(", {"actions.js": [1]}),
         (r"^function|称重超出范围", {"Weight.cpp": [2], "actions.js": [1]}),
@@ -941,9 +952,15 @@ def test_navigation_to_verified_save_after_review(indexed, monkeypatch):
 def test_required_terms_only_filter_candidates(indexed, monkeypatch, pattern, expected, mode):
     actual, batch = search(indexed, pattern, output_mode=mode)
     assert batch.navigation_metrics["index_used"] == 1
-    assert batch.navigation_metrics["pattern_kind"] == 2
+    if batch.navigation_metrics.get("pair_used"):
+        assert (
+            batch.navigation_metrics["pattern_kind"] == 1
+            and batch.navigation_metrics["pair_considered"]
+        )
+    else:
+        assert batch.navigation_metrics["pattern_kind"] == 2
     assert batch.navigation_metrics["index_excluded"] >= 25
-    assert not batch.term_lines and not batch.stopped_reason
+    assert bool(batch.term_lines) == (pattern == "称重|strictMode") and not batch.stopped_reason
     assert batch.options["pattern"] == pattern
     monkeypatch.setenv("CODE_SOURCE_INDEX_ENABLED", "false")
     control, original = search(indexed, pattern, output_mode=mode)
@@ -1176,5 +1193,96 @@ def test_virtual_dispatch_and_macros_still_need_real_references(indexed):
         assert "Dispatch.h" in targets and "Other.cpp" in targets
         assert "virtual" in reader.read("src/Dispatch.h", 1, 1)["text"]
         assert not mount.evidence
+
+    asyncio.run(run())
+
+
+def test_han_bit_collisions_never_remove_candidates():
+    from app.modules.knowledge.infrastructure.code_source_index import pair_bit, han_bitmap
+
+    pairs = ["一" + chr(0x4E00 + i) for i in range(2049)]
+    assert len(set(map(pair_bit, pairs))) < len(pairs)
+    assert len(han_bitmap("")) == 256
+    bitmap = han_bitmap("称重超")
+    for pair in ("称重", "重超"):
+        pos, bit = pair_bit(pair)
+        assert bitmap[pos] & 1 << bit
+
+
+def test_visible_symbol_prompt_is_only_for_unique_unlocated_calls():
+    from app.python_runtime.code_investigation import CodeInvestigation
+
+    progress = CodeInvestigation()
+    for line in (
+        "while(test);",
+        "if(ready)",
+        "// comment();",
+        "foo();\nbar();",
+        "foo(bar());",
+        "class X {",
+    ):
+        assert not progress.visible_call(line, 1, {})
+    hint = progress.visible_call("return obj.checkStatus(private_data);", 1, {})
+    assert "lookup_source_symbol" in hint and "private" not in hint
+    assert not progress.visible_call("checkStatus();", 2, {})
+    assert not progress.visible_call("bool valid() {\n return true;\n}\nvalid();", 2, {})
+    progress.symbol_checked("prior", unavailable=False)
+    assert not progress.visible_call("prior();", 2, {})
+    assert not progress.visible_call("another();", 1, {})
+    assert progress.visible_call("another();", 2, {})
+    assert progress._checked_names != progress._symbol_names
+
+
+def test_qualified_symbol_suggestion_requires_ambiguous_locations(indexed):
+    _, sandbox, _ = indexed
+    batch = SourceSearchBatch(
+        sandbox, indexed[0], search_options(dict(pattern=r"Weight::accept\("))
+    )
+    assert not batch.definition_name()
+    batch.navigation_metrics.update(located_lines=2)
+    assert batch.definition_name() == "accept"
+
+
+def test_verified_read_suggests_once_without_executing_lookup(indexed):
+    import asyncio
+
+    reader, _, mount = indexed
+    mount.navigation_guide(symbols=True)
+    mount.check = lambda q: (
+        dict(evidence_id="read-proof", svn_revision=7)
+        if q["action"] == "evidence"
+        else reader.grant.copy()
+    )
+    # Synthesize an independently verified one-line call in a controlled reader response.
+    read = reader.read
+    reader.read = lambda *a: dict(read(*a), text="return checkInventory(item);")
+
+    async def run():
+        for i in range(2):
+            call = f"verified-{i}"
+            args = await mount.before_native(
+                "Read", dict(file_path="source/src/Weight.cpp", limit=1), call
+            )
+            mount.pending[call]["read_turn"] = i + 1
+            result = await mount.after_native(
+                call,
+                dict(
+                    type="text",
+                    file=dict(
+                        filePath=args["file_path"],
+                        content="",
+                        numLines=1,
+                        startLine=1,
+                        totalLines=4,
+                    ),
+                ),
+            )
+            context = result["hookSpecificOutput"]["additionalContext"]
+            assert ("lookup_source_symbol" in context) == (i == 0)
+            assert "checkInventory" not in context and "read-proof" in context
+        assert (
+            mount.symbol_metrics["calls"] == 0
+            and mount.navigation_metrics["read_symbol_suggestions"] == 1
+        )
 
     asyncio.run(run())

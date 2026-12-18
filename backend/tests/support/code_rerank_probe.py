@@ -1,65 +1,70 @@
-"""隔离运行固定 CPU 模型。仅使用合成输入，按相同候选集对比拆批前后的结果。"""
+"""用基线镜像中的固定 FP32 模型和本地候选实现交替评分，仅用合成数据。"""
 
+import resource
 from statistics import median
 from time import monotonic
 
 from services.knowledge_embedding.online_queue import InferenceDeadline
-from services.knowledge_reranker import engine
-
-
-def original_batches(inputs):
-    # 每组仅四项，合计补齐后低于原批次上限。
-    assert len(inputs) <= 8 and max(map(len, inputs)) * len(inputs) <= 8192
-    yield inputs
+from services.knowledge_reranker import engine as baseline
+import candidate
 
 
 def compare():
-    model = engine.RerankerEngine()
-    current = engine.microbatches
-    phrases = [
-        "订单在审批通过并且库存足够时允许发布。",
-        "发货需要确认收货地点和承运人信息。",
-        "退货处理需要核对原始单据。",
-        "审批失败时不允许发布订单。",
-    ]
+    model = baseline.RerankerEngine()
+    query = "核对订单审批条件"
     for sample, sizes in (
-        ("short", [9, 9, 9, 9]),
-        ("mixed", [41, 16, 9, 4]),
-        ("long", [42, 43, 42, 42]),
+        ("duplicate", [8] * 16),
+        ("position", [8] * 6),
+        ("mixed", [18] + [10] * 8),
+        ("equal", [10] * 5),
+        ("unique", [8, 7, 5, 4, 3]),
+        ("tail", [22, 21, 20, 8, 5, 4, 3, 2, 1]),
     ):
-        docs = [[(p * n)[:1780]] for p, n in zip(phrases, sizes, strict=True)]
-        original, optimized = [], []
-        reference = None
+        docs = [
+            [
+                ("订单审批通过后允许提交。" * n)
+                + str(0 if sample in ("duplicate", "position") else i)
+            ]
+            for i, n in enumerate(sizes)
+        ]
+        times = [[], []]
         difference = 0.0
+        reference = None
+        costs = []
+        for module in (baseline, candidate):
+            pairs = module.prepare_pairs(model.tokenizer, query, docs, InferenceDeadline([])).inputs
+            split = module.microbatches
+            if module is candidate and len(set(map(tuple, pairs))) < len(pairs):
+                split = candidate._initial_batches
+            batches = list(split(sorted(pairs, key=len, reverse=True)))
+            if module is candidate:
+                batches = list({tuple(map(tuple, b)): b for b in batches}.values())
+                pairs = [row for batch in batches for row in batch]
+            padded = sum(len(b) * max(map(len, b)) for b in batches)
+            costs.append([len(pairs), len(batches), padded, padded - sum(map(len, pairs))])
+        assert costs[1][1] <= costs[0][1] and costs[1][2] <= costs[0][2]
         for run in range(3):
-            modes = [(original_batches, original), (current, optimized)]
-            for batches, times in modes if run % 2 == 0 else reversed(modes):
-                engine.microbatches = batches
+            for i in (run % 2, 1 - run % 2):
                 start = monotonic()
-                try:
-                    result = model.rank("请核对发布订单的审批条件。", docs, InferenceDeadline([]))
-                finally:
-                    engine.microbatches = current
-                times.append(round((monotonic() - start) * 1000))
+                result = (baseline, candidate)[i].RerankerEngine.rank(
+                    model, query, docs, InferenceDeadline([])
+                )
+                times[i].append(round((monotonic() - start) * 1000))
                 reference = reference or result
-                for key in ("token_counts", "truncated"):
-                    assert reference[key] == result[key]
-                expected, actual = reference["scores"], result["scores"]
-                assert sorted(range(4), key=expected.__getitem__) == sorted(
-                    range(4), key=actual.__getitem__
-                )
-                difference = max(
-                    difference, max(abs(a - b) for a, b in zip(expected, actual, strict=True))
-                )
+                assert all(result[k] == reference[k] for k in ("token_counts", "truncated"))
+                a, b = reference["scores"], result["scores"]
+                if sorted(range(len(a)), key=a.__getitem__) != sorted(
+                    range(len(b)), key=b.__getitem__
+                ):
+                    raise AssertionError(("ranking drift", sample))
+                difference = max(difference, max(abs(x - y) for x, y in zip(a, b, strict=True)))
                 assert difference < 0.0001
         print(
             sample,
-            "baseline_ms",
-            median(original),
-            "optimized_ms",
-            median(optimized),
-            "max_score_delta",
+            costs,
+            list(map(median, times)),
             difference,
+            resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             flush=True,
         )
 

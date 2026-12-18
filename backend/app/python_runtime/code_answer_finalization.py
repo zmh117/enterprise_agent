@@ -127,6 +127,10 @@ class CodeAnswerFinalization:
     def __init__(self) -> None:
         self.searches: dict[str, dict[str, Any]] = {}
         self.analyses: dict[str, dict[str, Any]] = {}
+        self.search_metrics: dict[str, dict[str, int]] = {}
+        self._comparisons: dict[tuple[Any, ...], tuple[set[str], set[str]]] = {}
+        self._read_sources: dict[str, str] = {}
+        self.search_hint = ""
         self.reminded = False
         self.unavailable = False
         self.answer_before_reminder = ""
@@ -166,13 +170,19 @@ class CodeAnswerFinalization:
         ):
             ref = f"{value['document_id']}@{value['revision_id']}"
             self._full_answers[ref] = _scope(search)
+            identifier = value["search_id"]
+            if identifier in self.search_metrics:
+                self.search_metrics[identifier]["full_reads"] += 1
+                self._read_sources[ref] = identifier
 
     def qualify(self, answer: str) -> str:
-        if not self._denied or answer.startswith(_NOTICE):
-            return answer
         refs = re.findall(
             r"<!--\s*code-answer:([A-Za-z0-9_-]{1,200}@[A-Za-z0-9_-]{1,200})\s*-->", answer
         )
+        for identifier, metrics in self.search_metrics.items():
+            metrics["cited"] = sum(self._read_sources.get(ref) == identifier for ref in set(refs))
+        if not self._denied or answer.startswith(_NOTICE):
+            return answer
         if self._denied.issubset({self._full_answers[r] for r in refs if r in self._full_answers}):
             return answer
         return _NOTICE + "\n\n" + answer
@@ -205,7 +215,7 @@ class CodeAnswerFinalization:
     def prepare(self, name: str, arguments: dict[str, Any]) -> None:
         if name == "knowledge_svn_update":
             search = self.searches.get(arguments["search_id"])
-            if search is None:
+            if search is None or self.search_metrics.get(arguments["search_id"], {}).get("higher"):
                 raise CodeKnowledgeError("CODE_SUCCESSFUL_SEARCH_REQUIRED")
             if (
                 any(
@@ -228,6 +238,51 @@ class CodeAnswerFinalization:
             # field; a paraphrase supplied by the model cannot change answer identity.
             arguments["question"] = search["question"]
 
+    def _track_search(
+        self, search: dict[str, Any], arguments: dict[str, Any], value: dict[str, Any]
+    ) -> None:
+        higher = (
+            value.get("match_kind") == "higher_revision_hint"
+            or arguments.get("version_mode") == "next_higher_hint"
+        )
+        key = (
+            *_scope(search),
+            value.get("resource_revision_id"),
+            value.get("index_id"),
+            higher,
+            arguments.get("top_k", 10),
+        )
+        questions, seen = self._comparisons.setdefault(key, (set(), set()))
+        question = search["question"]
+        refs = {
+            d["document_id"] + "@" + d["revision_id"]
+            for d in value.get("documents", [])
+            if d.get("document_id") and d.get("revision_id")
+        }
+        repeated = question in questions
+        self.search_metrics[value["search_id"]] = dict(
+            first=int(not questions),
+            repeat=int(repeated),
+            changed_query=int(bool(questions) and not repeated),
+            higher=int(higher),
+            returned=len(refs),
+            new_candidates=len(refs - seen),
+            partial=int(bool(value.get("partial"))),
+            full_reads=0,
+            cited=0,
+        )
+        seen.update(refs)
+        questions.add(question)
+        if higher:
+            self.search_hint = "较高版本只作线索，不能作为指定版本的结论或授权依据。"
+            return
+        self.search_hint = (
+            "同范围已查过相同问题。若条件和证据无变化，不要原样重搜。" if repeated else ""
+        )
+        if refs:
+            self.search_hint += "先用本次 search_id 和候选标识调用 knowledge_get_code_answer，核对完整答案、条件和例外。证据充分即复用。"
+        self.search_hint += "仅源码能证明的缺口沿本次 exact 检索申请核验。只有遗漏术语或条件且能带来新证据时，才保留原问题、否定和条件做一次同义补搜。"
+
     def observe(self, name: str, arguments: dict[str, Any], value: dict[str, Any]) -> None:
         if name == "knowledge_search" and value.get("source_kind") == "code":
             search = {
@@ -245,6 +300,7 @@ class CodeAnswerFinalization:
             previous = self.searches.setdefault(identifier, search)
             if previous != search:
                 raise CodeKnowledgeError("CODE_SEARCH_CONTEXT_CHANGED")
+            self._track_search(search, arguments, value)
             self._last_scope = _scope(search)
         elif name == "knowledge_get_code_answer":
             self._observe_answer(value)

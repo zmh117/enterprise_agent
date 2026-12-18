@@ -125,6 +125,7 @@ def sync():
         ).fetchall()
         print(
             MODE,
+            index.FORMAT[0],
             counts,
             round(elapsed, 3),
             "s",
@@ -234,7 +235,10 @@ async def compare_case(sandbox, g, name, pattern, scope):
                 if on and MODE != "baseline":
                     assert metrics.get("pattern_kind") == 2 and metrics.get("index_used") == 1
             if name == "short" and on:
-                assert metrics.get("index_fallback") == 1
+                if MODE == "baseline":
+                    assert metrics.get("index_fallback") == 1
+                else:
+                    assert metrics.get("pair_used") == 1 and metrics.get("output_truncated") == 0
             if name == "rare":
                 assert bool(result[1]) == (g["revision"] == 1)
             if name in {"rare", "none"} and on:
@@ -247,7 +251,10 @@ async def compare_case(sandbox, g, name, pattern, scope):
         if name in {"call", "alternatives"} and MODE != "baseline":
             assert all(a < b for a, b in zip(costs[1], costs[0], strict=True)), costs
         if name == "short":
-            assert costs[1] == costs[0]
+            if MODE == "baseline":
+                assert costs[1] == costs[0]
+            else:
+                assert all(a < b for a, b in zip(costs[1], costs[0], strict=True))
     if samples[0]:
         print(name, "warm", *[stats(rows) for rows in samples])
 

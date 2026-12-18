@@ -207,7 +207,7 @@ Runtime 在知识 MCP 会话空闲期间每 30 秒发送受控 ping，复用原 
 
 本次无需数据库迁移或重建 Qdrant。需协调更新 API/agent-worker（标准结果记录代码的部署消费者）、knowledge-mcp（保存调用关联摘要）和两个 Python Runtime；如更新发布绑定的 Skill，应重新发布并使用新 Job。旧失败任务不可直接把聊天文本标记为 supported，应在原环境与指定 SVN 版本重新检索、取得读取占用、核验证据并保存，再核对索引任务及知识检索结果。部署与真实模型验收不能由本地合成测试代替。
 
-当前模板为 `agent-system-prompt-v24`。Worker 请求与 Runtime 观察必须一起更新。只重启旧镜像不会带入修复。旧 Job 的冻结请求不改写，使用新 Job 验收。版本核对见 [runtime-prompt-version-drift](../runbooks/runtime-prompt-version-drift.md)。
+当前模板为 `agent-system-prompt-v28`。Worker 请求与 Runtime 观察必须一起更新。只重启旧镜像不会带入修复。旧 Job 的冻结请求不改写，使用新 Job 验收。版本核对见 [runtime-prompt-version-drift](../runbooks/runtime-prompt-version-drift.md)。
 
 
 ### 大工程检出与失败目录复用
@@ -217,3 +217,17 @@ Runtime 在知识 MCP 会话空闲期间每 30 秒发送受控 ping，复用原 
 任务展示连接、预检、下载、状态校验、版本与目录完整性校验、完整文件清单比对、登记阶段。失败记录只保存安全阶段/命令、输出类型、已处理字节/限制（存在时）、退出码和数字 SVN 错误号，不保存原始命令或输出。新版失败目录不会自动删除；复核中断后的 sparse 工作副本时，即使版本相同且 status 正常，缺项或非 infinity 深度也不能进入可分析状态。
 
 如果 `_data` 已有约 1.7 GiB：先升级服务，在原知识库找到原失败任务并点击“重新校验已有目录”。后台重新核对同一版本的远端清单和本地文件，成功后从“已完成的检出目录”选择并保存绑定。不完整、修改、损坏或锁定仍显示具体失败，保持目录，不自动执行 cleanup/revert/update。源码卷及原 PostgreSQL 记录必须保留，不能先删除目录。Mac Docker 合成 16000 文件验收通过不代表 Windows 现场工作副本已核实；现场需实际执行此重新校验。
+
+### 定位与保存复测
+
+在隔离样本分别模拟显式目标拼错与受管内容改变。前者须能纠错、必要重读、补齐覆盖并用新证据保存。后者检查同次执行 usage.source_termination 的 reason、phase、local_denials、local_save_denials 和 last_denial_ms。最后一项是终止到最近本地拒绝的间隔，无拒绝时为空。终止后停止新增读取、重申请和保存，不引导继续重试。已批准的事实可交付，未知项必须保留。普通排空、已成功的合法重放和可修正的覆盖缺口独立验证。
+
+用 knowledge_save.attempts 核对服务端尝试。仅有一次分析且具备可信终止审计时，local_termination.save_denials 单列本地拦截。多分析只看执行级数字，无回执不能推断成功。还要分别核对保存状态、引用、向量就绪与投递。未核实、部分或冲突不能升格为确定知识。
+
+### 同次执行检索和重排
+
+在 usage.knowledge_timings 中按工具和已有 mcp_call_id 对齐服务端检索阶段。code_search 的 first、repeat、changed_query 按授权资源、索引代次、环境、指定版本、模式和返回数区分。changed_query 只代表规范问题不同，是否属必要同义补搜仍需复核。higher 为独立的较高版本线索。returned 和 new_candidates 按文档与修订计数。full_reads 和 cited 分别记录核验的同版完整读取和最终引用。同一引用多次读取时归到最后一次完整读取。缺少计时或无法关联时保留未知，不以零替代。
+
+出现可能适用的候选先核对完整条件。证据充分时直接引用，源码缺口沿合法 exact 检索申请核验。有实际术语或条件缺口时保留一次保真补搜，保留对象、条件与否定。相同请求仍走正常授权、派发和复核，不能复用上次回执替代本次权限校验。
+
+分别核对 dispatch_wait_ms、remote_ms、elapsed_ms 和重排服务的 queue_ms、compute_ms。不得将嵌套或重叠阶段直接求和。固定模型的隔离对照见 [本轮证据](../../openspec/changes/recover-source-navigation-and-reduce-query-latency/evidence.md)。测试覆盖完整重复批次、单批内相同输入、混合长度、等长、无重复与长尾。逐行合并会改变 FP32 排序，生产实现仅复用完整输入和对应位置均相同的批次。无跨请求缓存，不降低精度或候选上限。

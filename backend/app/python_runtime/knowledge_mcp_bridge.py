@@ -40,9 +40,17 @@ class _Stopped(Exception):
 
 
 def _error(
-    code: str, *, name: str = "", issues: Any = None, meta: Any = None, missing: int = 0
+    code: str,
+    *,
+    name: str = "",
+    issues: Any = None,
+    meta: Any = None,
+    missing: int = 0,
+    guard: Any = None,
 ) -> types.CallToolResult:
     payload = error_payload(name, {"error_code": code, "input_issues": issues})
+    if guard is not None and (guard.termination or code == "CODE_SOURCE_TARGET_NOT_FOUND"):
+        payload["error"] = guard.feedback(code, payload["error"])
     if code == "CODE_OUTCOME_COVERAGE_MISSING" and 1 <= missing <= 100:
         payload["missing_count"] = missing
     return call_tool_result(
@@ -253,15 +261,29 @@ class KnowledgeMcpBridge:
                     ],
                     is_error=False,
                 )
-            except (CodeKnowledgeError, _Stopped):
+            except CodeKnowledgeError as exc:
+                if self.source_guard.termination or exc.code == "CODE_SOURCE_TARGET_NOT_FOUND":
+                    return _error(
+                        "CODE_SOURCE_INVESTIGATION_STOPPED"
+                        if self.source_guard.termination
+                        else exc.code,
+                        guard=self.source_guard,
+                    )
+                return _error("knowledge_job_denied")
+            except _Stopped:
                 return _error("knowledge_job_denied")
         if name == branch_contract.NAME:
             batch = getattr(self.source_guard, "parallel", None)
-            if batch is None or not branch_contract.DEPENDENCIES.issubset(self.frozen):
+            if (
+                self.source_guard is None
+                or batch is None
+                or not branch_contract.DEPENDENCIES.issubset(self.frozen)
+            ):
                 return _error("knowledge_job_denied")
             try:
                 self._check()
                 # 纯本地分支不持有远端派发锁。续期 ping 在调查期间必须继续。
+                self.source_guard.require_active()
                 result = await self._bounded(batch.dispatch(arguments, self.deadline))
                 return call_tool_result(
                     content=[
@@ -269,12 +291,25 @@ class KnowledgeMcpBridge:
                     ],
                     is_error="error" in result,
                 )
-            except (CodeKnowledgeError, _Stopped):
+            except CodeKnowledgeError as exc:
+                if self.source_guard.termination or exc.code == "CODE_SOURCE_TARGET_NOT_FOUND":
+                    return _error(
+                        "CODE_SOURCE_INVESTIGATION_STOPPED"
+                        if self.source_guard.termination
+                        else exc.code,
+                        guard=self.source_guard,
+                    )
+                return _error("knowledge_job_denied")
+            except _Stopped:
                 return _error("knowledge_job_denied")
         return await self._remote_tool(name, arguments)
 
     def _render_source_result(
-        self, name: str, arguments: dict[str, Any], result: types.CallToolResult
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        result: types.CallToolResult,
+        timing: dict[str, Any],
     ) -> None:
         """只在本地模型内容中追加指引，结构化数据仍由宿主核验。"""
         if self.source_guard is not None and isinstance(result.structured_content, dict):
@@ -284,6 +319,17 @@ class KnowledgeMcpBridge:
                     text=json.dumps(result.structured_content, ensure_ascii=False),
                 )
             ]
+            if (
+                name == "knowledge_search"
+                and result.structured_content.get("source_kind") == "code"
+                and not self.source_guard.answers.unavailable
+            ):
+                timing["code_search"] = self.source_guard.answers.search_metrics[
+                    result.structured_content["search_id"]
+                ]
+                guide = self.source_guard.answers.search_hint
+                result.content.append(types.TextContent(type="text", text=guide))
+                self.source_guard.progress.remember_mcp_hint(name, arguments, guide)
             if (
                 name in {"knowledge_svn_update", "knowledge_get_source_operation"}
                 and result.structured_content.get("state") == "succeeded"
@@ -312,6 +358,7 @@ class KnowledgeMcpBridge:
                 self._check()
                 if self.source_guard is not None:
                     await self.source_guard.before_mcp(name, arguments)
+                    self._check()
                 started = time.monotonic()
                 timing["dispatch_wait_ms"] = min(3_600_000, int((started - entered) * 1000))
                 try:
@@ -342,7 +389,7 @@ class KnowledgeMcpBridge:
                     )
                 if self.source_guard is not None:
                     result = await self.source_guard.after_mcp(name, result, arguments)
-                    self._render_source_result(name, arguments, result)
+                    self._render_source_result(name, arguments, result, timing)
                 return call_tool_result(
                     content=result.content,
                     structured_content=result.structured_content,
@@ -356,7 +403,7 @@ class KnowledgeMcpBridge:
             self._source_failed(exc.code)
             if exc.code == "CODE_OUTCOME_COVERAGE_MISSING" and exc.diagnostic:
                 return _error(exc.code, missing=exc.diagnostic["missing_count"])
-            return _error(exc.code)
+            return _error(exc.code, guard=self.source_guard)
         except _Stopped as exc:
             self._source_failed(exc.code)
             return _error(exc.code)
@@ -373,6 +420,8 @@ class KnowledgeMcpBridge:
     def _source_failed(self, code: str) -> None:
         if self.source_guard is not None:
             self.source_guard.answers.failed(code)
+            if self.source_guard.answers.unavailable and self.source_guard.grant:
+                self.source_guard.terminate(code, "knowledge")
 
     @staticmethod
     def _http_error(body: bytearray) -> str:

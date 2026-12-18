@@ -84,7 +84,7 @@ def prepare_pairs(
     return PreparedPairs(inputs, truncated)
 
 
-def microbatches(inputs: list[list[int]]) -> Iterator[list[list[int]]]:
+def _initial_batches(inputs: list[list[int]]) -> Iterator[list[list[int]]]:
     batch: list[list[int]] = []
     for pair in inputs:
         # Padding 也占用真实计算/内存预算。
@@ -99,6 +99,28 @@ def microbatches(inputs: list[list[int]]) -> Iterator[list[list[int]]]:
         batch.append(pair)
     if batch:
         yield batch
+
+
+def _padded(batch: list[list[int]]) -> int:
+    return len(batch) * max(map(len, batch))
+
+
+def microbatches(inputs: list[list[int]]) -> Iterator[list[list[int]]]:
+    """相邻两批仅移动分界，不改变顺序、批次数或预算。"""
+    batches = list(_initial_batches(inputs))
+    for pos in range(len(batches) - 1):
+        left, right = batches[pos : pos + 2]
+        pairs = left + right
+        best = _padded(left) + _padded(right)
+        for cut in range(
+            max(1, len(pairs) - MAX_BATCH_PAIRS), min(len(pairs), MAX_BATCH_PAIRS + 1)
+        ):
+            a, b = pairs[:cut], pairs[cut:]
+            x, y = _padded(a), _padded(b)
+            if max(x, y) <= MAX_BATCH_TOKENS and x + y < best:
+                batches[pos : pos + 2] = [a, b]
+                best = x + y
+    yield from batches
 
 
 class RerankerEngine:
@@ -143,15 +165,25 @@ class RerankerEngine:
         ordered = sorted(enumerate(prepared.inputs), key=lambda item: (-len(item[1]), item[0]))
         scores: list[float] = [0.0] * len(ordered)
         offset = 0
-        for batch in microbatches([ids for _, ids in ordered]):
+        # FP32 在不同批次形状甚至不同行位置可有微小差异，逐行去重会改变排名。
+        # 只在本次请求内重用完整、同序、同形的评分批次。重复项保留原分界。
+        cache: dict[tuple[tuple[int, ...], ...], list[float]] = {}
+        pairs = [ids for _, ids in ordered]
+        repeated = len(set(map(tuple, pairs))) < len(pairs)
+        batches = _initial_batches(pairs) if repeated else microbatches(pairs)
+        for batch in batches:
             deadline.check()
-            encoded = self.tokenizer.pad(
-                [{"input_ids": ids, "attention_mask": [1] * len(ids)} for ids in batch],
-                padding=True,
-                return_tensors="pt",
-            )
-            with torch.inference_mode():
-                logits = self.model(**encoded).logits.reshape(-1).float().tolist()
+            key = tuple(map(tuple, batch))
+            if key not in cache:
+                encoded = self.tokenizer.pad(
+                    [{"input_ids": ids, "attention_mask": [1] * len(ids)} for ids in batch],
+                    padding=True,
+                    return_tensors="pt",
+                )
+                with torch.inference_mode():
+                    logits = self.model(**encoded).logits.reshape(-1).float().tolist()
+                cache[key] = logits
+            logits = cache[key]
             deadline.check()
             for (position, _), score in zip(
                 ordered[offset : offset + len(batch)], logits, strict=True

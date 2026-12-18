@@ -93,7 +93,10 @@ class SourceSearchBatch:
                 return ()
             metrics["pattern_kind"] = 2
             terms = tuple(m["name"].replace(r"\.", ".").encode() for m in found if m)
-        if any(len(term.decode()) < 3 for term in terms):
+        if any(
+            len(term.decode()) < 3 and not (literals and code_source_index.han_pair(term.decode()))
+            for term in terms
+        ):
             metrics["pattern_fallback"] = 2
             return ()
         return terms
@@ -107,6 +110,11 @@ class SourceSearchBatch:
         if not match:
             return ""
         name = match["name"]
+        if "::" in name or r"\." in name:
+            if self.navigation_metrics.get("located_lines", 0) < 2:
+                return ""
+            name = name.replace(r"\.", "::").split("::")[-1]
+            return name if re.fullmatch(r"[A-Za-z_]\w{1,127}", name) else ""
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{2,127}", name):
             return ""
         if pattern.endswith(r"\(") or re.search(r"[a-z][A-Z]|[A-Za-z]_[A-Za-z]", name):
@@ -409,12 +417,14 @@ class SourceSearchBatch:
             else:
                 raise CodeKnowledgeError("CODE_SOURCE_SEARCH_OUTPUT_UNSUPPORTED")
         limit = self.options["head_limit"]
-        truncated = bool(self.stopped_reason) or len(rows) >= limit or len(names) >= limit
+        output_limited = len(rows) >= limit or len(names) >= limit
+        truncated = bool(self.stopped_reason) or output_limited
         rows = rows[:limit]
         # Long source lines must not turn a bounded search into a huge response.
         while rows and len("\n".join(rows).encode()) > 64 * 1024:
             rows.pop()
-            truncated = True
+            truncated = output_limited = True
+        self.navigation_metrics["output_truncated"] = int(output_limited)
         output = {
             "mode": self.options["output_mode"],
             "numFiles": len(matched),

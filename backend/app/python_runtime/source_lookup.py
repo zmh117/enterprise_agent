@@ -78,6 +78,21 @@ def _check_stamp(reader: CodeCheckoutReader, db: sqlite3.Connection) -> None:
         raise ValueError("stale metadata")
 
 
+def _filters(
+    terms: tuple[bytes, ...], metrics: dict[str, int], available: bool
+) -> tuple[list[tuple[int, int]], str] | None:
+    pairs = [index.pair_bit(t.decode()) for t in terms if index.han_pair(t.decode())]
+    long_terms = tuple(t for t in terms if not index.han_pair(t.decode()))
+    expr = _match(long_terms)
+    valid = bool(terms) and (not long_terms or bool(expr))
+    if pairs:
+        metrics["pair_considered"] = 1
+    if not valid or not available:
+        metrics["index_fallback"] = 1 if not valid else 2
+        return None
+    return pairs, expr
+
+
 def exclusions(
     reader: CodeCheckoutReader,
     path: str,
@@ -93,10 +108,10 @@ def exclusions(
         metrics["single_file"] = 1
         metrics["index_fallback"] = 3
         return {}
-    expr = _match(terms)
-    if not expr or not reader.grant.get("source_index_sha256"):
-        metrics["index_fallback"] = 1 if not expr else 2
+    filters = _filters(terms, metrics, bool(reader.grant.get("source_index_sha256")))
+    if filters is None:
         return {}
+    pairs, expr = filters
     start = time.monotonic()
     cutoff = min(deadline, start + 1.0)
 
@@ -118,27 +133,45 @@ def exclusions(
                 metrics["index_fallback"] = 3
                 return {}
             cap = min(4097, (total + 1) // 2)
-            hits = {
-                r[0]
-                for r in db.execute(
-                    f"SELECT path FROM source_files WHERE {where} AND id IN "
-                    "(SELECT rowid FROM source_fts WHERE source_fts MATCH ?) LIMIT ?",
-                    (*args, expr, cap),
-                )
-            }
+            hits = (
+                {
+                    r[0]
+                    for r in db.execute(
+                        f"SELECT path FROM source_files WHERE {where} AND id IN "
+                        "(SELECT rowid FROM source_fts WHERE source_fts MATCH ?) LIMIT ?",
+                        (*args, expr, cap),
+                    )
+                }
+                if expr
+                else set()
+            )
             if len(hits) >= cap:
                 metrics["index_fallback"] = 3
                 return {}
             skip = {}
-            for name, checksum, stamps in db.execute(
-                f"SELECT path,checksum,stamps FROM source_files WHERE {where} AND skip=''", args
+            column = "han_pairs" if pairs else "NULL"
+            for i, (name, checksum, stamps, bitmap) in enumerate(
+                db.execute(
+                    f"SELECT path,checksum,stamps,{column} FROM source_files WHERE {where} AND skip=''",
+                    args,
+                )
             ):
+                if i % 256 == 0:
+                    active()
+                if pairs and (
+                    not isinstance(bitmap, bytes)
+                    or len(bitmap) != 256
+                    or any(bitmap[pos] & (1 << bit) for pos, bit in pairs)
+                ):
+                    hits.add(name)
+                    if len(hits) >= cap:
+                        metrics["index_fallback"] = 3
+                        return {}
                 if name not in hits:
                     skip[name] = (checksum, stamps)
-                if len(skip) % 512 == 0:
-                    active()
+            active()
             _check_stamp(reader, db)
-        metrics.update(index_used=1, index_candidates=len(hits))
+        metrics.update(index_used=1, index_candidates=len(hits), pair_used=int(bool(pairs)))
         return skip
     except CodeKnowledgeError:
         raise
@@ -169,6 +202,7 @@ def lookup(
         raise CodeKnowledgeError("CODE_SOURCE_SEARCH_INVALID")
     path = code_path(args.get("path", "").removeprefix("source/"), root=True)
     where, params = _scope(reader, path)
+    reader.check_target(path)
     reader.tracked(path, directory=not path or (reader.root / path).is_dir(), search_parent=True)
     found: list[dict[str, Any]] = []
     seen = set()

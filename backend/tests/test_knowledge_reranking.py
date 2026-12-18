@@ -365,6 +365,20 @@ def test_length_grouped_batches_restore_original_document_score_order(monkeypatc
     assert observed == sorted(observed, reverse=True)
     assert result["scores"] == [float(97 + i) for i in range(12)]
     assert result["token_counts"] == sorted(result["token_counts"])
+    observed.clear()
+    from app.modules.knowledge.domain.rerank_contract import MAX_DOCUMENT_TOKENS
+
+    full = "x" * MAX_DOCUMENT_TOKENS
+    repeated = [[full], [full + "x"], ["y"], [full], ["y"], ["z"]]
+    result = engine.rank("Q", repeated, InferenceDeadline([]))
+    assert result["scores"] == list(map(float, [120, 120, 121, 120, 121, 122]))
+    assert result["truncated"] == [False, True, False, False, False, False]
+    assert len(observed) == 6
+    observed.clear()
+    duplicates = [["x"]] * 16
+    first = engine.rank("Q", duplicates, InferenceDeadline([]))
+    assert len(observed) == 8 and first["scores"] == [120.0] * 16
+    assert engine.rank("Q", duplicates, InferenceDeadline([])) == first and len(observed) == 16
 
 
 def test_mixed_lengths_avoid_padding_without_changing_pairs():

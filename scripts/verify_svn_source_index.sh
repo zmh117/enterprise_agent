@@ -13,8 +13,8 @@ initialize() {
 
 probe_node() {
     case "$1" in
-        create|update|back|rebuild) user=10003:10010; image=ea-index-sync:verify; access=rw ;;
-        baseline) user=10002:10002; image=ea-index-runtime:coverage-base; access=ro ;;
+        create|update|back|rebuild) user=10003:10010; image=ea-index-sync:${sync_tag:-verify}; access=rw ;;
+        baseline) user=10002:10002; image=ea-index-runtime:${base_tag:-coverage-base}; access=ro ;;
         verify|benchmark|cancel) user=10002:10002; image=ea-index-runtime:verify; access=ro ;;
         *) exit 2 ;;
     esac
@@ -35,6 +35,16 @@ dual_read() {
     return "$result"
 }
 
+if [ "${SOURCE_INDEX_COMPARE_RECOVERY:-0}" = 1 ] || [ "${SOURCE_INDEX_COMPARE_BASELINE:-0}" = 1 ]; then
+    if [ "${SOURCE_INDEX_COMPARE_RECOVERY:-0}" = 1 ]; then base_tag=recovery-base; fi
+    initialize
+    sync_tag=recovery-base
+    probe_node create
+    probe_node baseline
+    docker volume rm "$volume" >/dev/null
+    volume=$(docker volume create)
+fi
+sync_tag=verify
 initialize
 probe_node create
 dual_read verify
@@ -44,7 +54,4 @@ probe_node back
 probe_node verify
 probe_node rebuild
 initialize
-if [ "${SOURCE_INDEX_COMPARE_BASELINE:-0}" = "1" ]; then
-    probe_node baseline
-fi
 probe_node benchmark

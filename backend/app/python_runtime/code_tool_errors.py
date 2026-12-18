@@ -1,6 +1,8 @@
 """Fixed source and sandbox refusal facts, safe for ordinary tool audit."""
 
 MESSAGES = {
+    "CODE_SOURCE_INVESTIGATION_STOPPED": "本次源码调查已停止，不再尝试读取或保存。",
+    "CODE_SOURCE_TARGET_NOT_FOUND": "授权范围内未找到指定目标。请核对路径，不要原样重试。",
     "CODE_READ_GRANT_REQUIRED": "尚未取得源码读取授权。先检索指定版本，缺证时用成功的 search_id 调用 knowledge_svn_update。已提交则用 knowledge_get_source_operation 查询，取得 source_access.directory 后再读授权路径。授权失败时停止并说明未核验。",
     "CODE_SOURCE_DIRECTORY_REQUIRED": "请明确选择 source_access.directory 下的授权目录或文件。不能搜索沙盒根目录，附件和笔记请分别指定 inputs 或 work/notes。",
     "CODE_CHECKOUT_IDENTITY_CHANGED": "检出目录身份异常，需要维护核验后再使用",

@@ -2,6 +2,8 @@
 
 代码和自动化测试已覆盖以下能力，但仍缺目标环境、真实 Provider 或新 Publication/Job 的验收证据。不得用本地测试、Mock、合成数据、容器健康或配置存在代替；取得真实证据前保持未验收。
 
+- [源码导航恢复及查询延迟验收](../openspec/changes/recover-source-navigation-and-reduce-query-latency/tasks.md) 第 6 组待办。核对新旧授权发布和双 Runtime、固定版本与知识初态、独立会话与隔离写回、脱敏题集冷暖交替、关键业务结果和同值边界盲评，再核算等权交付耗时与各阶段收益并演练回滚。单次调试不能代替整组验收。见[隔离证据和复测方法](../openspec/changes/recover-source-navigation-and-reduce-query-latency/evidence.md)。
+
 原始任务文本可在提交 `f89eea8e` 的 `openspec/changes/archive/` 中追溯。已被当前设计取代的旧项未列入，包括整版代码预提取、Runtime 协议 1.3 切换、可部署 ONES Mock 全链和每小时知识调度。
 
 ## 身份、渠道与外部操作

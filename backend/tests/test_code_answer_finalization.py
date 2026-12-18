@@ -677,3 +677,117 @@ def test_review_keeps_confirmed_paths_and_later_unknowns_without_reset():
     result["support_status"] = "partial"
     review.check(args, can_review=False)
     assert review.metrics["reads"] == 1 and review.metrics["status"] == "unresolved"
+
+
+def test_terminal_cause_precedes_queued_save_and_stop(tmp_path):
+    async def run():
+        mount = CodeSourceMount(
+            root=tmp_path, capability={}, check=lambda _: pytest.fail("unexpected grant or save")
+        )
+        update = bind(mount.answers)
+        mount.grant = {"analysis_id": "analysis"}
+        client = bridge(Remote(), source_guard=mount)
+        try:
+            async with client._lock:
+                queued = asyncio.create_task(
+                    client.call_tool("knowledge_save_code_answer", save_args())
+                )
+                await asyncio.sleep(0)
+                mount.terminate("CODE_CHECKOUT_DIRTY", "source")
+                mount.terminate("CODE_SOURCE_GRANT_CHANGED", "grant")
+            first = await queued
+            second = await client.call_tool("knowledge_save_code_answer", save_args())
+            for response in [first, second]:
+                assert (
+                    response.structured_content["error_code"] == "CODE_SOURCE_INVESTIGATION_STOPPED"
+                )
+                assert "CODE_CHECKOUT_DIRTY" in response.structured_content["error"]
+            assert (
+                "列出" in first.structured_content["error"]
+                and "列出" not in second.structured_content["error"]
+            )
+            assert mount.termination["local_save_denials"] == 2
+            with pytest.raises(CodeKnowledgeError, match="INVESTIGATION_STOPPED"):
+                await mount.before_mcp("knowledge_svn_update", update)
+            for _ in range(2):
+                assert not mount.answers.stop("analysis", budget_available=True, answer="test")
+            assert not mount.answers.reminded and all(
+                t["remote_ms"] is None for t in client.timings
+            )
+            assert "未能核验" in mount.answers.qualify("test")
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_local_stop_counts_are_separate_and_whitelisted():
+    from app.modules.knowledge.infrastructure.code_save_outcome import _local_stop, _outcome
+
+    terminal = dict(reason="CODE_CHECKOUT_DIRTY", local_save_denials=2, query="private")
+    assert _local_stop({"source_termination": terminal}) == dict(
+        reason="CODE_CHECKOUT_DIRTY", save_denials=2
+    )
+    assert not _local_stop({"source_termination": dict(terminal, reason="private")})
+    analysis = dict(saved_revision_id=None, save_request_hash=None, state="closed")
+    assert _outcome(analysis, [], admitted=True)["attempts"] == 0
+    assert _outcome(analysis, [dict(status="STARTED")], admitted=True)["state"] == "unconfirmed"
+
+
+def test_search_comparison_is_scoped_preserves_conditions_and_higher_hint():
+    state = CodeAnswerFinalization()
+    query = "未批准时是否不能发布"
+    base = search_code(state, question=query)
+    doc = dict(document_id="doc", revision_id="rev")
+    for key, q, docs in [
+        ("again", query, [doc]),
+        ("extra", "未审批时是否禁止发布", [doc, dict(doc, revision_id="new")]),
+    ]:
+        state.observe("knowledge_search", dict(query=q), dict(base, search_id=key, documents=docs))
+        assert "knowledge_get_code_answer" in state.search_hint
+        assert (key == "again") == ("原样重搜" in state.search_hint)
+        assert state.searches[key]["question"] == q
+    state.observe(
+        "knowledge_search",
+        dict(query=query),
+        dict(base, search_id="high", match_kind="higher_revision_hint", documents=[doc]),
+    )
+    state.observe(
+        "knowledge_search",
+        dict(query=query, top_k=2),
+        dict(base, search_id="other", documents=[doc]),
+    )
+    assert (
+        state.search_metrics["high"]["higher"] == 1 and state.search_metrics["other"]["first"] == 1
+    )
+    with pytest.raises(CodeKnowledgeError, match="SUCCESSFUL_SEARCH"):
+        state.prepare("knowledge_svn_update", {"search_id": "high"})
+    state.observe(
+        "knowledge_get_code_answer",
+        {},
+        dict(
+            base,
+            **doc,
+            content_scope="full_answer",
+            support_status="supported",
+            match_kind="exact",
+            requires_verification=False,
+            matched_revision=100,
+            svn_revision=100,
+        )
+        | {"search_id": "extra"},
+    )
+    state.qualify("合成回答 <!-- code-answer:doc@rev -->")
+    assert state.search_metrics["again"]["repeat"] == 1
+    assert state.search_metrics["extra"] == dict(
+        first=0,
+        repeat=0,
+        changed_query=1,
+        higher=0,
+        new_candidates=1,
+        returned=2,
+        partial=0,
+        full_reads=1,
+        cited=1,
+    )
+    assert query not in str(state.search_metrics) and "doc" not in str(state.search_metrics)

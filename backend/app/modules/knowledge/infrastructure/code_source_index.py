@@ -9,12 +9,32 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import zlib
 from typing import Any
 from urllib.parse import quote
 
 from app.modules.knowledge.infrastructure.code_source import file_stamp, stamp_beneath
 
-FORMAT = (1, "svn-text-v1", "universal-ctags-5.9.20210829.0-v1")
+_PAIR = re.compile("(?=([一-鿿]{2}))")
+
+
+def pair_bit(pair: str) -> tuple[int, int]:
+    return divmod(zlib.crc32(pair.encode()) & 2047, 8)
+
+
+def han_bitmap(text: str) -> bytes:
+    bits = bytearray(256)
+    for match in _PAIR.finditer(text):
+        pos, bit = pair_bit(match[1])
+        bits[pos] |= 1 << bit
+    return bytes(bits)
+
+
+def han_pair(text: str) -> bool:
+    return len(text) == 2 and _PAIR.match(text) is not None
+
+
+FORMAT = (2, "svn-text-v1", "universal-ctags-5.9.20210829.0-v1")
 MAX_INDEX = 1024**3
 IDENTITY = (
     "checkout_id",

@@ -1245,3 +1245,116 @@ def test_broad_route_counts_scanned_files_scopes_and_turns():
     assert not progress.route_hint(options, metrics, 513, 2)
     assert progress.route_hint(dict(options, path="other"), metrics, 513, 2)
     assert progress.route_hint(options, dict(index_fallback=1, pattern_fallback=2), 512, 3)
+
+
+def test_mistyped_grep_target_can_recover_in_same_grant(setup):
+    reader, _, mount = setup
+
+    async def run():
+        with pytest.raises(CodeKnowledgeError, match="CODE_SOURCE_TARGET_NOT_FOUND"):
+            await mount.before_native("Grep", dict(path="source/src/typo.cpp", pattern="ab"), "bad")
+        assert not mount.closing and not mount.answers.unavailable and not mount.pending
+        good = await mount.before_native("Read", {"file_path": "source/src/Review.cpp"}, "evidence")
+        assert good["file_path"] == str(reader.root / "src/Review.cpp")
+        await mount.failed("evidence")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "parent",
+        "duplicate",
+        "orphan",
+        "actual",
+        "selected",
+        "removed",
+        "replaced",
+        "link",
+        "untracked",
+        "outside",
+        "traversal",
+    ],
+)
+def test_absence_requires_stable_authorized_parent(tmp_path, case):
+    import sqlite3
+
+    reader = make_reader(tmp_path)
+    db = reader.root / ".svn/wc.db"
+    path = "src/missing"
+    sql = {
+        "parent": "DELETE FROM NODES WHERE local_relpath='src'",
+        "duplicate": "INSERT INTO NODES SELECT * FROM NODES WHERE local_relpath='src'",
+        "orphan": "INSERT INTO NODES(local_relpath) VALUES('src/missing/child')",
+        "actual": "INSERT INTO ACTUAL_NODE VALUES('src/missing')",
+    }
+    expected = "CODE_CHECKOUT_DIRTY"
+    if case in sql:
+        with sqlite3.connect(db) as conn:
+            conn.execute(sql[case])
+        reader = type(reader)(tmp_path, reader.grant)
+    elif case == "selected":
+        reader.grant["allowed_paths"] = [path + "/subdir"]
+        path += "/subdir/x"
+    elif case == "removed":
+        path = "src/Review.cpp"
+        (reader.root / path).unlink()
+    elif case == "replaced":
+        data = db.read_bytes()
+        db.rename(db.with_suffix(".old"))
+        db.write_bytes(data)
+        expected = "CODE_CHECKOUT_CHANGED"
+    elif case == "link":
+        (reader.root / path).symlink_to(reader.root / "other")
+        expected = "CODE_SOURCE_PATH_DENIED"
+    elif case == "untracked":
+        path = "src/untracked.cpp"
+    elif case == "outside":
+        path = "other/missing"
+        expected = "CODE_SOURCE_PATH_DENIED"
+    else:
+        path = "src/../missing"
+        expected = "CODE_PATH_INVALID"
+    with pytest.raises(CodeKnowledgeError, match=expected):
+        reader.check_target(path)
+        reader.tracked(path)
+
+
+def test_missing_explicit_read_and_symbol_are_recoverable(setup):
+    _, _, mount = setup
+
+    async def run():
+        with pytest.raises(CodeKnowledgeError, match="CODE_SOURCE_TARGET_NOT_FOUND"):
+            await mount.before_native("Read", {"file_path": "source/src/absent.cpp"}, "a")
+        with pytest.raises(CodeKnowledgeError, match="CODE_SOURCE_TARGET_NOT_FOUND"):
+            await mount.lookup_symbol(dict(name="check", path="src/absent.cpp"), lambda: None)
+        assert (
+            mount.navigation_metrics["target_misses"] == 2
+            and not mount.pending
+            and not mount.closing
+        )
+
+    asyncio.run(run())
+
+
+def test_terminal_discards_queued_search_and_late_read(setup):
+    _, _, mount = setup
+
+    async def run():
+        await mount.before_native("Read", dict(file_path="source/src/Review.cpp"), "late")
+        async with mount.search_lock:
+            queued = asyncio.create_task(
+                mount.before_native("Grep", dict(path="source/src", pattern="reject"), "waiting")
+            )
+            async with asyncio.timeout(3):
+                while not mount.search_lock._waiters:
+                    await asyncio.sleep(0.001)
+            mount.terminate("CODE_CHECKOUT_DIRTY", "source")
+        with pytest.raises(CodeKnowledgeError, match="INVESTIGATION_STOPPED"):
+            await queued
+        with pytest.raises(CodeKnowledgeError, match="INVESTIGATION_STOPPED"):
+            await mount.after_native("late", {})
+        assert not mount.pending and not mount.evidence and not mount.search_lock.locked()
+
+    asyncio.run(run())
