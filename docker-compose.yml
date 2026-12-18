@@ -1161,6 +1161,55 @@ services:
       timeout: 8s
       retries: 3
       start_period: 10s
+  # 匿名快照入口默认仅发布到回环地址。内网部署时发布地址和 Host 校验共用同一配置。
+  ones-knowledge-mcp:
+    profiles: ["ones-knowledge-mcp"]
+    image: enterprise-agent/ones-knowledge-mcp:local
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: knowledge-mcp
+    command: ["python", "-m", "services.knowledge_mcp_server.external"]
+    # 与受管内容连接使用同一只读文件 ACL，内部 knowledge-mcp 的 UID/挂载不变。
+    user: "10003:10003"
+    environment:
+      DATABASE_DSN: *platform-dsn
+      PGOPTIONS: "-c default_transaction_read_only=on"
+      ONES_KNOWLEDGE_MCP_BIND: &ones-knowledge-mcp-bind "${ONES_KNOWLEDGE_MCP_BIND:-127.0.0.1}"
+      APP_CONFIG_MASTER_KEY_FILE: /run/secrets/app_config_master_key
+    secrets: [app_config_master_key]
+    ports:
+      - target: 19108
+        published: "19108"
+        host_ip: *ones-knowledge-mcp-bind
+    networks: [knowledge-managed, ones-knowledge-edge]
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777,uid=10003,gid=10003
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 1
+    mem_limit: 512m
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+      knowledge-qdrant:
+        condition: service_started
+      knowledge-embedding-online:
+        condition: service_healthy
+      knowledge-reranker:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:19108/health', timeout=6)"]
+      interval: 15s
+      timeout: 8s
+      retries: 3
+      start_period: 15s
   knowledge-embedding:
     image: enterprise-agent/knowledge-embedding:local
     build:
@@ -1735,6 +1784,7 @@ networks:
     internal: true
     name: ${KNOWLEDGE_CONTENT_NETWORK:-${COMPOSE_PROJECT_NAME}_knowledge_managed}
   knowledge-http-edge: {}
+  ones-knowledge-edge: {}
   agent-runtime-control:
     internal: true
   document-processing:

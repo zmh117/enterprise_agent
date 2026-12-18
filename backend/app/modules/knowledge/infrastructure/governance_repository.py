@@ -83,6 +83,16 @@ class GovernanceStore:  # noqa: PLR0904
             (base_id, excluding),
         )
 
+    def published_ones_ids(self, *, after: str, limit: int) -> tuple[str, ...]:
+        rows = self.database.execute(
+            f"select distinct b.id from {self.t('knowledge_base')} b "
+            f"join {self.t('retrieval_resource')} r on r.knowledge_base_id=b.id "
+            "where b.kind='ones' and r.status='enabled' and r.published_revision_id is not null "
+            "and b.id>? order by b.id limit ?",
+            (after, limit),
+        )
+        return tuple(row["id"] for row in rows)
+
     def published_bindings(
         self, base_ids: tuple[str, ...]
     ) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:

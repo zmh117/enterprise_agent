@@ -269,11 +269,12 @@ KNOWLEDGE_TOOL_CONTRACTS = {
 }
 
 _ones_search = KNOWLEDGE_TOOL_CONTRACTS["knowledge_search"]
+ONES_SEARCH_OUTPUT_SCHEMA = _ones_search.output_schema
 KNOWLEDGE_TOOL_CONTRACTS["knowledge_search"] = KnowledgeToolContract(
     _ones_search.identifier,
     _ones_search.description,
     _ones_search.input_schema,
-    {"type": "object", "oneOf": [_ones_search.output_schema, SEARCH_RESULT]},
+    {"type": "object", "oneOf": [ONES_SEARCH_OUTPUT_SCHEMA, SEARCH_RESULT]},
 )
 KNOWLEDGE_TOOL_CONTRACTS.update(
     {

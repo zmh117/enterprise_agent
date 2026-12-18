@@ -199,25 +199,7 @@ class KnowledgeSearch:
         except CodeKnowledgeError as exc:
             failure = KnowledgeGovernanceError(exc.code)
         except VectorError as exc:
-            code = "knowledge_search_dependency_failed"
-            if exc.code.startswith("knowledge_embedding_"):
-                code = (
-                    exc.code
-                    if exc.code in {"knowledge_embedding_busy", "knowledge_embedding_read_timeout"}
-                    else "knowledge_embedding_unavailable"
-                )
-            elif exc.code.startswith("knowledge_rerank_"):
-                code = (
-                    exc.code
-                    if exc.code
-                    in {
-                        "knowledge_rerank_busy",
-                        "knowledge_rerank_read_timeout",
-                        "knowledge_rerank_input_limit",
-                    }
-                    else "knowledge_rerank_unavailable"
-                )
-            failure = KnowledgeGovernanceError(code)
+            failure = retrieval_error(exc)
         except AppError:
             failure = KnowledgeGovernanceError("knowledge_job_denied")
         except Exception:
@@ -404,10 +386,6 @@ class KnowledgeSearch:
             if self.access_mode is KnowledgeAccessMode.ONLINE
             else None
         )
-        index = content.vectors.get(pin.index_code)
-        qdrant = content.qdrant or self.qdrant
-        if index is None:
-            raise KnowledgeGovernanceError("knowledge_index_unavailable")
 
         def recheck() -> None:
             budget.check()
@@ -418,122 +396,37 @@ class KnowledgeSearch:
             self.resources.recheck(pin)
             budget.check()
 
-        recheck()
-        with stage("embedding"):
-            self.embedding.check()
-            recheck()
-        with stage("vector_search"):
-            qdrant.check(index)
-            recheck()
-        with stage("embedding"):
-            vector = self.embedding.call([request.query], encode=True)["vectors"][0]
-            recheck()
-        selected_mode = retrieval_mode(index)
-        with stage("vector_search"):
-            candidates = retrieve_points(qdrant, index, vector, request.query, selected_mode)
-            pool = candidate_pool(content.vectors, index, candidates)
-            recheck()
-        with stage("rerank"):
-            ranked = rerank(pool, request.query, self.reranker)
-            recheck()
-        documents, timed_out = self._select_documents(
-            ranked.documents,
-            token=token,
-            request=request,
-            access=access,
-            pin=pin,
-            budget=budget,
+        def select(documents: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+            return self._select_documents(
+                documents,
+                token=token,
+                request=request,
+                access=access,
+                pin=pin,
+                budget=budget,
+                recheck=recheck,
+            )
+
+        result, summary = retrieve_ones_snapshot(
+            request,
+            pin,
+            content,
+            embedding=self.embedding,
+            qdrant=self.qdrant,
+            reranker=self.reranker,
+            access_mode=self.access_mode,
             recheck=recheck,
+            select=select,
         )
-        with stage("response"):
-            ids = tuple(document["document_id"] for document in documents)
-            snapshots = content.records.document_snapshots(
-                pin.knowledge_base_id, pin.source_id, ids
-            )
-            results: list[dict[str, Any]] = []
-            for document in documents:
-                snapshot = snapshots[document["document_id"]]
-                if snapshot["current_revision_id"] != document["revision_id"]:
-                    raise KnowledgeGovernanceError("knowledge_candidate_invalid")
-                results.append(
-                    {
-                        **{
-                            key: document[key]
-                            for key in ("document_id", "revision_id", "retrieval_score")
-                        },
-                        "rank": len(results) + 1,
-                        "index_id": pin.index_id,
-                        "source_id": pin.source_id,
-                        "work_item_uuid": snapshot["external_id"],
-                        "number": snapshot["external_number"],
-                        **{
-                            key: snapshot[key]
-                            for key in (
-                                "title",
-                                "document_kind",
-                                "source_name",
-                                "source_project_id",
-                                "source_project_name",
-                                "source_status_name",
-                            )
-                        },
-                        **{
-                            key: value.isoformat() if isinstance(value, datetime) else value
-                            for key in ("source_updated_at", "ingested_at")
-                            for value in (snapshot[key],)
-                        },
-                        "evidence": [
-                            {**evidence, "text": pool.rows[evidence["chunk_id"]]["evidence_text"]}
-                            for evidence in document["evidence"]
-                        ],
-                    }
-                )
-            recheck()
-            pool.recheck(content.vectors, index)
-            if (
-                content.records.document_snapshots(pin.knowledge_base_id, pin.source_id, ids)
-                != snapshots
-            ):
-                raise KnowledgeGovernanceError("knowledge_candidate_invalid")
-            recheck()
-            partial = len(results) < request.top_k and (
-                timed_out
-                or len(candidates) >= route_limit(selected_mode)
-                or len(pool.documents) > MAX_DOCUMENTS
-            )
         self.audit.record(
             "knowledge.search.completed",
             status="success",
             summary="知识检索完成",
             actor_id=access.actor_id,
             job_id=access.job_id,
-            payload={
-                "knowledge_base_id": pin.knowledge_base_id,
-                "resource_revision_id": pin.revision_id,
-                "index_id": pin.index_id,
-                "returned": len(results),
-                "access_mode": self.access_mode.value,
-                "partial": partial,
-                "retrieval_mode": selected_mode,
-                "ranking_profile_hash": ranked.profile_hash,
-                "rerank_executed": bool(pool.selected),
-                "rerank_duration_ms": round(ranked.duration_ms, 3),
-            },
+            payload=summary,
         )
-        return {
-            "knowledge_base_id": pin.knowledge_base_id,
-            "resource_revision_id": pin.revision_id,
-            "index_id": pin.index_id,
-            "documents": results,
-            "content_mode": "ingested_snapshot",
-            "access_mode": self.access_mode.value,
-            "content_scope": "matched_chunks",
-            "retrieval_mode": selected_mode,
-            "ranking_method": "cross_encoder",
-            "ranking_profile_hash": ranked.profile_hash,
-            "partial": partial,
-            "partial_reason": "bounded_search" if partial else None,
-        }
+        return result
 
     def _select_documents(
         self,
@@ -577,3 +470,145 @@ class KnowledgeSearch:
             )
             checked += len(batch)
         return selected, False
+
+
+def retrieval_error(exc: VectorError) -> KnowledgeGovernanceError:
+    code = "knowledge_search_dependency_failed"
+    if exc.code.startswith("knowledge_embedding_"):
+        code = (
+            exc.code
+            if exc.code in {"knowledge_embedding_busy", "knowledge_embedding_read_timeout"}
+            else "knowledge_embedding_unavailable"
+        )
+    elif exc.code.startswith("knowledge_rerank_"):
+        code = (
+            exc.code
+            if exc.code
+            in {
+                "knowledge_rerank_busy",
+                "knowledge_rerank_read_timeout",
+                "knowledge_rerank_input_limit",
+            }
+            else "knowledge_rerank_unavailable"
+        )
+    return KnowledgeGovernanceError(code)
+
+
+def retrieve_ones_snapshot(
+    request: SearchRequest,
+    pin: PinnedKnowledgeResource,
+    content: KnowledgeContent,
+    *,
+    embedding: EmbeddingPort,
+    qdrant: QdrantPort,
+    reranker: RerankPort,
+    access_mode: KnowledgeAccessMode,
+    recheck: Callable[[], None],
+    select: Callable[[list[dict[str, Any]]], tuple[list[dict[str, Any]], bool]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """共用文档召回、重排和片段投影。调用方负责绑定资源、复核和选择可返回的文档。"""
+    index = content.vectors.get(pin.index_code)
+    qdrant = content.qdrant or qdrant
+    if index is None:
+        raise KnowledgeGovernanceError("knowledge_index_unavailable")
+
+    recheck()
+    with stage("embedding"):
+        embedding.check()
+        recheck()
+    with stage("vector_search"):
+        qdrant.check(index)
+        recheck()
+    with stage("embedding"):
+        vector = embedding.call([request.query], encode=True)["vectors"][0]
+        recheck()
+    selected_mode = retrieval_mode(index)
+    with stage("vector_search"):
+        candidates = retrieve_points(qdrant, index, vector, request.query, selected_mode)
+        pool = candidate_pool(content.vectors, index, candidates)
+        recheck()
+    with stage("rerank"):
+        ranked = rerank(pool, request.query, reranker)
+        recheck()
+    documents, timed_out = select(ranked.documents)
+    with stage("response"):
+        ids = tuple(document["document_id"] for document in documents)
+        snapshots = content.records.document_snapshots(pin.knowledge_base_id, pin.source_id, ids)
+        results: list[dict[str, Any]] = []
+        for document in documents:
+            snapshot = snapshots[document["document_id"]]
+            if snapshot["current_revision_id"] != document["revision_id"]:
+                raise KnowledgeGovernanceError("knowledge_candidate_invalid")
+            results.append(
+                {
+                    **{
+                        key: document[key]
+                        for key in ("document_id", "revision_id", "retrieval_score")
+                    },
+                    "rank": len(results) + 1,
+                    "index_id": pin.index_id,
+                    "source_id": pin.source_id,
+                    "work_item_uuid": snapshot["external_id"],
+                    "number": snapshot["external_number"],
+                    **{
+                        key: snapshot[key]
+                        for key in (
+                            "title",
+                            "document_kind",
+                            "source_name",
+                            "source_project_id",
+                            "source_project_name",
+                            "source_status_name",
+                        )
+                    },
+                    **{
+                        key: value.isoformat() if isinstance(value, datetime) else value
+                        for key in ("source_updated_at", "ingested_at")
+                        for value in (snapshot[key],)
+                    },
+                    "evidence": [
+                        {**evidence, "text": pool.rows[evidence["chunk_id"]]["evidence_text"]}
+                        for evidence in document["evidence"]
+                    ],
+                }
+            )
+        recheck()
+        pool.recheck(content.vectors, index)
+        if (
+            content.records.document_snapshots(pin.knowledge_base_id, pin.source_id, ids)
+            != snapshots
+        ):
+            raise KnowledgeGovernanceError("knowledge_candidate_invalid")
+        recheck()
+        partial = len(results) < request.top_k and (
+            timed_out
+            or len(candidates) >= route_limit(selected_mode)
+            or len(pool.documents) > MAX_DOCUMENTS
+        )
+    result = {
+        "knowledge_base_id": pin.knowledge_base_id,
+        "resource_revision_id": pin.revision_id,
+        "index_id": pin.index_id,
+        "documents": results,
+        "content_mode": "ingested_snapshot",
+        "access_mode": access_mode.value,
+        "content_scope": "matched_chunks",
+        "retrieval_mode": selected_mode,
+        "ranking_method": "cross_encoder",
+        "ranking_profile_hash": ranked.profile_hash,
+        "partial": partial,
+        "partial_reason": "bounded_search" if partial else None,
+    }
+    summary = {
+        "knowledge_base_id": pin.knowledge_base_id,
+        "resource_revision_id": pin.revision_id,
+        "index_id": pin.index_id,
+        "returned": len(results),
+        "access_mode": access_mode.value,
+        "partial": partial,
+        "retrieval_mode": selected_mode,
+        "ranking_profile_hash": ranked.profile_hash,
+        "rerank_executed": bool(pool.selected),
+        "rerank_duration_ms": round(ranked.duration_ms, 3),
+    }
+    return result, summary

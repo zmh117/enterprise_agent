@@ -215,6 +215,46 @@ def test_model_endpoint_only_reaches_prepare_jobs(compose_cli):
         assert set(service["networks"]) == {"knowledge-managed"}
 
 
+@pytest.mark.parametrize(
+    ("variables", "ip"),
+    [
+        ({}, "127.0.0.1"),
+        ({"ONES_KNOWLEDGE_MCP_BIND": ""}, "127.0.0.1"),
+        ({"ONES_KNOWLEDGE_MCP_BIND": "192.168.1.50"}, "192.168.1.50"),
+    ],
+)
+def test_ones_mcp_is_opt_in_with_matching_bind_and_cursor_url(compose_cli, variables, ip):
+    name = "ones-knowledge-mcp"
+    default = render(compose_cli, **variables)["services"]
+    assert name not in default
+    services = render(
+        compose_cli, COMPOSE_PROFILES=name, KNOWLEDGE_HTTP_BIND="192.0.2.10", **variables
+    )["services"]
+    assert services["knowledge-mcp"] == default["knowledge-mcp"]
+    assert "knowledge-http" not in services
+    service = services[name]
+    assert service["build"]["target"] == "knowledge-mcp"
+    assert service["command"] == ["python", "-m", "services.knowledge_mcp_server.external"]
+    assert service["read_only"] and service["cap_drop"] == ["ALL"]
+    assert service["user"] == "10003:10003"
+    assert service["environment"]["PGOPTIONS"] == "-c default_transaction_read_only=on"
+    assert {s["source"] for s in service["secrets"]} == {"app_config_master_key"}
+    assert not service.get("volumes") and "agent-runtime-control" not in service["networks"]
+    assert set(service["depends_on"]) == {
+        "postgres",
+        "migrator",
+        "knowledge-qdrant",
+        "knowledge-embedding-online",
+        "knowledge-reranker",
+    }
+    (port,) = service["ports"]
+    assert (port["host_ip"], port["published"], port["target"]) == (ip, "19108", 19108)
+    assert service["environment"]["ONES_KNOWLEDGE_MCP_BIND"] == ip
+    example = "cursor.mcp.json" if ip == "127.0.0.1" else "cursor.lan.mcp.json"
+    cursor = json.loads((ROOT / "knowledge" / example).read_text())
+    assert cursor == {"mcpServers": {"ones-knowledge": {"url": f"http://{ip}:19108/mcp"}}}
+
+
 def test_shared_http_is_opt_in_and_only_publishes_fixed_vector_services(compose_cli):
     assert "knowledge-http" not in render(compose_cli)["services"]
     for bind in ("127.0.0.1", "192.0.2.10"):

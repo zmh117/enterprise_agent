@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "ones-knowledge": {
+      "url": "http://192.168.1.50:19108/mcp"
+    }
+  }
+}

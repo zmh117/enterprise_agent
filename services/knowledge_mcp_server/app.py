@@ -47,7 +47,7 @@ def _request(context: ServerRequestContext) -> Request:
     return context.request
 
 
-def _result(
+def tool_result(
     payload: dict[str, Any], *, error: bool = False, meta: dict[str, str] | None = None
 ) -> types.CallToolResult:
     return types.CallToolResult(
@@ -131,11 +131,11 @@ def create_server(tools: KnowledgeMcpTools, calls: BoundedCalls) -> Server:
                 ),
                 request.state.control,
             )
-            return _result(payload, meta=handle.result_meta())
+            return tool_result(payload, meta=handle.result_meta())
         except Exception as exc:
             error = safe_failure(exc)
             failed_handle = getattr(exc, "mcp_audit_handle", None)
-            return _result(
+            return tool_result(
                 {"error": error.safe_message, "error_code": error.error_code},
                 error=True,
                 meta=failed_handle.result_meta()
@@ -157,7 +157,7 @@ class KnowledgeSecurityMiddleware:
     def __init__(self, app: ASGIApp, allowed_hosts: tuple[str, ...]) -> None:
         self.app, self.allowed_hosts = app, allowed_hosts
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:  # noqa: C901, PLR0915
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:  # noqa: C901
         if scope["type"] != "http" or scope["path"] != "/mcp":
             await self.app(scope, receive, send)
             return
@@ -224,32 +224,6 @@ class KnowledgeSecurityMiddleware:
                 or "content-encoding" in headers
             ):
                 raise ValueError
-            lengths = headers.getlist("content-length")
-            if lengths and (
-                len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit()
-            ):
-                raise ValueError
-            status = 413
-            if lengths and int(lengths[0]) > MAX_REQUEST_BYTES:
-                raise ValueError
-            body = bytearray()
-            async with asyncio.timeout(max(0, control.remaining())):
-                while True:
-                    message = await receive()
-                    if message["type"] == "http.disconnect":
-                        return
-                    body.extend(message.get("body", b""))
-                    if len(body) > MAX_REQUEST_BYTES:
-                        raise ValueError
-                    if not message.get("more_body", False):
-                        break
-            status = 400
-            value = json.loads(body, object_pairs_hook=strict_object)
-            if not isinstance(value, dict) or value.get("jsonrpc") != "2.0":
-                raise ValueError
-            # SDK 参数模型错误可能带原值，预先验证并仅返回固定错误。
-            model = types.ClientRequest if "id" in value else types.ClientNotification
-            TypeAdapter(model).validate_python(value)
             request.state.principal, request.state.control = auth[0][7:], control
         except Exception:
             if control.remaining() <= 0:
@@ -260,59 +234,121 @@ class KnowledgeSecurityMiddleware:
                 headers={"Cache-Control": "no-store"},
             )(scope, receive, send)
             return
-        delivered = False
-        disconnected = asyncio.Event()
+        await dispatch_rpc(self.app, scope, receive, send, control, continuation=bool(continuation))
 
-        async def watch_disconnect() -> None:
-            # JSON-response transport 等待结果时不读 receive，入口负责观察断开。
+
+async def dispatch_rpc(
+    app: ASGIApp,
+    scope: Scope,
+    receive: Receive,
+    send: Send,
+    control: CallControl,
+    *,
+    continuation: bool = False,
+) -> None:
+    """校验单条协议消息，转发原请求并在连接关闭时取消在途检索。"""
+    headers = Request(scope).headers
+    status = 400
+    try:
+        lengths = headers.getlist("content-length")
+        if lengths and (len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit()):
+            raise ValueError
+        status = 413
+        if lengths and int(lengths[0]) > MAX_REQUEST_BYTES:
+            raise ValueError
+        body = bytearray()
+        async with asyncio.timeout(max(0, control.remaining())):
             while True:
                 message = await receive()
                 if message["type"] == "http.disconnect":
-                    control.cancelled.set()
-                    disconnected.set()
                     return
+                body.extend(message.get("body", b""))
+                if len(body) > MAX_REQUEST_BYTES:
+                    raise ValueError
+                if not message.get("more_body", False):
+                    break
+        status = 400
+        value = json.loads(body, object_pairs_hook=strict_object)
+        if not isinstance(value, dict) or value.get("jsonrpc") != "2.0":
+            raise ValueError
+        # SDK 参数模型错误可能带原值，预先验证并仅返回固定错误。
+        model = types.ClientRequest if "id" in value else types.ClientNotification
+        TypeAdapter(model).validate_python(value)
+    except Exception:
+        code = "knowledge_mcp_input_invalid"
+        if control.remaining() <= 0:
+            status, code = 408, "knowledge_search_budget_exhausted"
+        await JSONResponse(
+            {"error": "知识服务请求被拒绝", "error_code": code},
+            status_code=status,
+            headers={"Cache-Control": "no-store"},
+        )(scope, receive, send)
+        return
+    await _dispatch_body(app, scope, receive, send, control, bytes(body), continuation)
 
-        async def replay() -> Message:
-            nonlocal delivered
-            if delivered:
-                await disconnected.wait()
-                return {"type": "http.disconnect"}
-            delivered = True
-            return {"type": "http.request", "body": bytes(body), "more_body": False}
 
-        async def no_store(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                extra = [(b"cache-control", b"no-store")]
-                if continuation and control.response_principal:
-                    extra.append(
-                        (
-                            KNOWLEDGE_CONTINUATION_HEADER.lower().encode(),
-                            control.response_principal.encode(),
-                        )
+async def _dispatch_body(
+    app: ASGIApp,
+    scope: Scope,
+    receive: Receive,
+    send: Send,
+    control: CallControl,
+    body: bytes,
+    continuation: bool,
+) -> None:
+    delivered = False
+    disconnected = asyncio.Event()
+
+    async def watch_disconnect() -> None:
+        # JSON-response transport 等待结果时不读 receive，入口负责观察断开。
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                control.cancelled.set()
+                disconnected.set()
+                return
+
+    async def replay() -> Message:
+        nonlocal delivered
+        if delivered:
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+        delivered = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def no_store(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            extra = [(b"cache-control", b"no-store")]
+            if continuation and control.response_principal:
+                extra.append(
+                    (
+                        KNOWLEDGE_CONTINUATION_HEADER.lower().encode(),
+                        control.response_principal.encode(),
                     )
-                message = {
-                    **message,
-                    "headers": [*message.get("headers", []), *extra],
-                }
-            await send(message)
+                )
+            message = {
+                **message,
+                "headers": [*message.get("headers", []), *extra],
+            }
+        await send(message)
 
-        async def dispatch_request() -> None:
-            await self.app(scope, replay, no_store)
+    async def dispatch_request() -> None:
+        await app(scope, replay, no_store)
 
-        dispatch = asyncio.create_task(dispatch_request())
-        watcher = asyncio.create_task(watch_disconnect())
-        try:
-            done, _ = await asyncio.wait((dispatch, watcher), return_when=asyncio.FIRST_COMPLETED)
-            if dispatch in done:
-                await dispatch
-            else:
-                await watcher
-        finally:
-            control.cancelled.set()
-            dispatch.cancel()
-            watcher.cancel()
-            await asyncio.gather(dispatch, watcher, return_exceptions=True)
-            control.response_principal = ""
+    dispatch = asyncio.create_task(dispatch_request())
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        done, _ = await asyncio.wait((dispatch, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if dispatch in done:
+            await dispatch
+        else:
+            await watcher
+    finally:
+        control.cancelled.set()
+        dispatch.cancel()
+        watcher.cancel()
+        await asyncio.gather(dispatch, watcher, return_exceptions=True)
+        control.response_principal = ""
 
 
 class _Transport:
@@ -331,8 +367,28 @@ def create_app(
     allowed_hosts: tuple[str, ...] = ("knowledge-mcp", "knowledge-mcp:9108", "127.0.0.1:9108"),
 ) -> KnowledgeSecurityMiddleware:
     calls = BoundedCalls()
+    app = streamable_app(
+        create_server(tools, calls),
+        calls,
+        ready=ready,
+        close=close,
+        allowed_hosts=allowed_hosts,
+        server_code=KNOWLEDGE_MCP_SERVER_CODE,
+    )
+    return KnowledgeSecurityMiddleware(app, allowed_hosts)
+
+
+def streamable_app(
+    server: Server,
+    calls: BoundedCalls,
+    *,
+    ready: Callable[[], None],
+    close: Callable[[], None],
+    allowed_hosts: tuple[str, ...],
+    server_code: str,
+) -> Starlette:
     manager = StreamableHTTPSessionManager(
-        app=create_server(tools, calls),
+        app=server,
         json_response=True,
         stateless=True,
         max_request_body_size=MAX_REQUEST_BYTES,
@@ -346,11 +402,9 @@ def create_app(
     async def health(_: Request) -> JSONResponse:
         try:
             await calls.run(ready, CallControl(seconds=5))
-            return JSONResponse({"status": "ok", "server_code": KNOWLEDGE_MCP_SERVER_CODE})
+            return JSONResponse({"status": "ok", "server_code": server_code})
         except Exception:
-            return JSONResponse(
-                {"status": "degraded", "server_code": KNOWLEDGE_MCP_SERVER_CODE}, status_code=503
-            )
+            return JSONResponse({"status": "degraded", "server_code": server_code}, status_code=503)
 
     @asynccontextmanager
     async def lifespan(_: Starlette) -> Any:
@@ -366,7 +420,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.router.redirect_slashes = False
-    return KnowledgeSecurityMiddleware(app, allowed_hosts)
+    return app
 
 
 def create_default_app() -> KnowledgeSecurityMiddleware:

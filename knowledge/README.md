@@ -42,12 +42,84 @@ docker compose -f docker-compose.yml up -d --build
 
 | 操作 | 文档 |
 | --- | --- |
+| Cursor 只读查询 ONES | [本机](#本机客户端查询-ones-知识库) · [虚拟机内网部署](#虚拟机内网部署) · [查询和验证](#在-cursor-中查询和验证) |
 | 安装、启停、计划字段、进度与错误排查 | [网页运维](OPERATIONS.md) |
 | 采集凭据与范围、首次全量、四小时刷新、补采与恢复 | [采集与同步](../docs/runbooks/knowledge-ones-hourly-sync.md) |
 | 资源验证发布、双重授权、工具合同 | [知识治理](../docs/runbooks/knowledge-governance.md) |
 | 显式建立索引、跨架构与 Qdrant 维护 | [本地向量索引](../docs/runbooks/knowledge-local-vector-index.md) |
 | 重排模型、效果评测与升级 | [检索评测](../docs/runbooks/knowledge-retrieval-evaluation.md) |
 | 历史离线输入和分块 CLI | [离线导入](../docs/operations/knowledge-offline-import.md)、[文本分块](../docs/operations/knowledge-text-chunking.md) |
+
+## 通过 MCP 查询 ONES 知识库
+
+**这个只读入口免登录。** 任何能直连服务的客户端都可查询全部已启用、已发布且可用的 ONES 入库快照，包括以后发布的库。服务不检查个人或应用权限，不访问实时 ONES。使用外部模型时，工具结果可能随上下文发给模型服务。
+
+服务默认不启动。以下单独启动命令适用于已完成迁移、PostgreSQL、知识模型和 Qdrant 正常运行的主机。在仓库根目录执行。无需开启下文的 Qdrant 和 Embedding 共享。
+
+### 本机客户端查询 ONES 知识库
+
+保留 `ONES_KNOWLEDGE_MCP_BIND` 默认值，只向宿主机的 `127.0.0.1:19108` 发布。
+
+```sh
+docker compose up -d --build --no-deps ones-knowledge-mcp
+docker compose ps ones-knowledge-mcp
+curl --fail http://127.0.0.1:19108/health
+```
+
+本机 Cursor 使用[回环配置](cursor.mcp.json)，连接 `http://127.0.0.1:19108/mcp`。
+
+### 虚拟机内网部署
+
+只在可信网络启用。服务使用明文 HTTP，[绑定宿主机地址](https://docs.docker.com/engine/network/port-publishing/)不会按客户端来源地址过滤请求。通过虚拟机网络策略或防火墙仅向可信网段放行 TCP 19108。外部电脑可通过 VPN 连接内网，请勿将该端口转发到公网。
+
+在**虚拟机**的项目根目录 `.env` 中指定分配给虚拟机的内网 IPv4。将下文所有 `192.168.1.50` 替换为实际地址。支持 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16` 内的单个地址。不支持 `0.0.0.0`、公网 IP 或主机名。
+
+```dotenv
+ONES_KNOWLEDGE_MCP_BIND=192.168.1.50
+```
+
+在虚拟机上单独构建并启动服务，检查发布地址应为 `192.168.1.50:19108`。
+
+```sh
+docker compose up -d --build --no-deps ones-knowledge-mcp
+docker compose port ones-knowledge-mcp 19108
+```
+
+如需随平台常规部署启动，在虚拟机的 `.env` 中另设 `COMPOSE_PROFILES=ones-knowledge-mcp`。已有其他 profile 时用逗号追加。仅设置绑定地址不会自动启用服务。
+
+在另一台电脑上检查连通性。能登录虚拟机或打开平台网页并不能证明 19108 可达。
+
+```sh
+curl --noproxy '*' --fail http://192.168.1.50:19108/health
+```
+
+返回 `status=ok` 后，使用[内网配置](cursor.lan.mcp.json)。虚拟机本身与其他电脑均使用同一内网地址。服务校验请求中的地址和端口，使用其他主机名访问会被拒绝。
+
+```json
+{
+  "mcpServers": {
+    "ones-knowledge": {
+      "url": "http://192.168.1.50:19108/mcp"
+    }
+  }
+}
+```
+
+切回本机访问时，将 `ONES_KNOWLEDGE_MCP_BIND` 改回 `127.0.0.1` 并重新执行上面的启动和端口检查命令。只改 `.env` 不会更新已运行的容器。
+
+### 在 Cursor 中查询和验证
+
+按 [Cursor MCP 配置说明](https://cursor.com/docs/context/mcp)，将对应示例中的 `ones-knowledge` 条目合并到项目的 `.cursor/mcp.json` 或个人的 `~/.cursor/mcp.json`，保留其他服务。在 Cursor 中启用后，可以直接说「用 ones-knowledge 查询缺陷库里与称重超差有关的 3 条记录，按重排顺序列出编号、标题和依据」。
+
+- `knowledge_list_bases({})` 列出库名、编码和 ID。每页最多 50 个，`has_more=true` 时用 `cursor` 传入上页的 `next_cursor`。
+- `knowledge_search({"resource_code":"bug","query":"称重超差","top_k":3})` 在指定库检索。资源编码以目录为准，也可将 `resource_code` 换成 `knowledge_base_id`。一次选一个库，查询 1–2000 字符，默认返回 10 条，最多 20 条。
+- 以 `documents[].rank` 为最终顺序，`retrieval_score` 仅为召回分。`ranking_method=cross_encoder` 表示采用文档重排。`evidence[].text` 是入库快照的命中片段，最多三段，可能已过时。`partial=true` 表示结果受限。重排失败会报错。单次检索上限 360 秒，客户端可能更早超时。
+
+安装了 Cursor CLI 时，可用 `cursor-agent mcp list-tools ones-knowledge` 检查工具发现。按提示启用后应看到上面两个工具。完整重排可能超过一分钟，[Cursor 团队曾说明部分 CLI / ACP 版本有 60 秒调用限制](https://forum.cursor.com/t/agent-acp-mcp-tools-call-times-out-at-60s-with-no-way-to-configure-it/163925/5)。长查询可在桌面 IDE 中使用，或在其他支持配置超时的客户端为工具调用预留至少 360 秒。
+
+入口复用发布资源的受管存储连接，平台和外部 PostgreSQL 均以只读会话运行。服务使用受管只读文件解析已发布连接的凭据引用，客户端无需提供任何凭据。配置或连接失效时检查知识资源的技术验证及发布状态。`/health` 仅检查进程与平台数据库，实际搜索还需要可用的索引和模型。
+
+运行 `docker compose stop ones-knowledge-mcp` 即可关闭。如已添加自动启动配置，同时从 `COMPOSE_PROFILES` 中移除 `ones-knowledge-mcp`。平台内部 `knowledge-mcp` 仍执行任务和权限校验。
 
 ## 一次性维护与网络
 
