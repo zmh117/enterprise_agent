@@ -108,3 +108,77 @@ def test_registration_rejects_nested_and_symlink_aliases(workspace):
             relative_dir="alias",
             selected_paths=[""],
         )
+
+
+def test_idle_maintenance_only_verifies_registered_scope(workspace, monkeypatch):
+    from types import SimpleNamespace
+    from contextlib import nullcontext
+    from app.cli import rebuild_source_index as maintenance
+
+    runtime, store, source, checkout, root = workspace
+    access = SimpleNamespace(
+        checkout_connection=lambda *_: {"id": "original"},
+        entry=lambda ref, _: ref,
+        client=lambda *_: nullcontext(SimpleNamespace(source=None)),
+    )
+    checks = []
+
+    def pinned(_, path, paths, physical_key):
+        assert path == root / "mes" and paths == [""] and physical_key == checkout["physical_key"]
+
+        def inspect(revision):
+            checks.append(revision)
+            return dict(operative_revision=revision, selected_paths=paths)
+
+        return SimpleNamespace(inspect=inspect)
+
+    monkeypatch.setenv("CODE_SOURCE_INDEX_ENABLED", "true")
+    monkeypatch.setattr(maintenance, "SvnWorkingCopy", pinned)
+    outcomes = iter([None, "c" * 64])
+    monkeypatch.setattr(maintenance, "refresh", lambda *_: next(outcomes))
+
+    def rebuild():
+        maintenance.rebuild(store, checkout["id"], "code-resource", root, access, root)
+
+    with pytest.raises(CodeKnowledgeError, match="INDEX_UNAVAILABLE"):
+        rebuild()
+    assert store.row("code_checkout", checkout["id"])["source_index_sha256"] is None
+    rebuild()
+    current = store.row("code_checkout", checkout["id"])
+    assert current["source_index_sha256"] == "c" * 64 and current["generation"] == 0
+    ctx = analysis_context(runtime, source, checkout)
+    analysis = confirm(store, ctx, store.begin(ctx, "read"))
+    with pytest.raises(CodeKnowledgeError, match="WORKSPACE_BUSY"):
+        rebuild()
+    assert checks == [100, 100] and store.require_reader(ctx, analysis["id"])["state"] == "reading"
+
+
+def test_rolled_back_or_late_update_cannot_authorize_an_orphan(workspace):
+    from datetime import timedelta
+    from app.modules.agent.infrastructure.runtime_pool_store import database_now, timestamp
+
+    runtime, store, source, checkout, _ = workspace
+    ctx = analysis_context(runtime, source, checkout, revision=101)
+    analysis = store.begin(ctx, "write")
+    op = store.row("code_checkout", checkout["id"])["writer_operation_id"]
+    store.db.execute(
+        f"UPDATE {store.t('code_svn_operation')} SET state='running',owner_instance_id='writer',claim_version=1,lease_until=?,started_at=? WHERE id=?",
+        (
+            timestamp(database_now(store.db) + timedelta(seconds=30)),
+            timestamp(database_now(store.db)),
+            op,
+        ),
+    )
+
+    def publish(claim):
+        store.confirm_reading(ctx, op, owner="writer", claim=claim, source_index_sha256="b" * 64)
+
+    with pytest.raises(CodeKnowledgeError, match="LEASE_LOST"):
+        publish(0)
+    with pytest.raises(RuntimeError, match="synthetic abort"):
+        with store.db.unit_of_work():
+            publish(1)
+            raise RuntimeError("synthetic abort")
+    row = store.row("code_checkout", checkout["id"])
+    assert row["source_index_sha256"] is None and row["writer_operation_id"] == op
+    assert store.row("code_analysis", analysis["id"])["read_acquired_at"] is None

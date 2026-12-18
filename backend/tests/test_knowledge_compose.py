@@ -262,3 +262,18 @@ def test_code_volume_name_is_shared_across_host_and_controller_rendering(compose
         mount = next(m for m in config["services"][service]["volumes"] if m["target"] == target)
         assert mount["type"] == "volume" and mount["source"] == "code-svn-checkout"
         assert "bind" not in mount
+
+
+@pytest.mark.parametrize("enabled", ["true", "false"])
+def test_source_index_rollout_and_controller_build(compose_cli, enabled):
+    from app.modules.knowledge.infrastructure.operations_compose import BUILD_SERVICES
+
+    services = render(compose_cli, CODE_SOURCE_INDEX_ENABLED=enabled)["services"]
+    assert "knowledge-sync" in BUILD_SERVICES
+    for name, target in (
+        ("knowledge-sync", "knowledge-sync"),
+        ("python-agent-runtime-a", "python-agent-runtime"),
+        ("python-agent-runtime-b", "python-agent-runtime"),
+    ):
+        assert services[name]["environment"]["CODE_SOURCE_INDEX_ENABLED"] == enabled
+        assert services[name]["build"]["target"] == target

@@ -13,7 +13,7 @@ from app.shared.tool_contract import (
     tool_schema_hash,
 )
 
-from . import branch_contract
+from . import branch_contract, source_lookup
 from .file_mcp_bridge import LOCAL_FILE_OUTPUT_TOOL
 from .job_sandbox import FILE_TOOL_NAMES
 from .log_evidence_scanner import LOG_EVIDENCE_INPUT_SCHEMA, LOG_EVIDENCE_TOOL
@@ -155,28 +155,7 @@ def build_tool_contract_observation(
                 "status": "RUNTIME_DERIVED",
             }
         )
-    if branch_contract.eligible(
-        context.retrieved_context.get("code_source"),
-        {item.tool_name for item in context.mcp_bindings if item.server_code == "knowledge-mcp"},
-    ):
-        effective.append(
-            {
-                "server_code": "knowledge-mcp",
-                "tool_name": branch_contract.NAME,
-                "sdk_tool_name": branch_contract.SDK_NAME,
-                "origin": "runtime_derived",
-                "schema_hash": tool_schema_hash(branch_contract.SCHEMA),
-                "authorization_status": "ALLOWED",
-                "dependency_tool_name": "knowledge_svn_update",
-            }
-        )
-        rows.append(
-            {
-                "server_code": "knowledge-mcp",
-                "tool_name": branch_contract.NAME,
-                "status": "RUNTIME_DERIVED",
-            }
-        )
+    _add_source_tools(context, effective, rows)
     effective.extend(_builtin_tools(context, file_job))
     effective.sort(key=lambda item: str(item["sdk_tool_name"]))
     declared_tools = [
@@ -273,3 +252,36 @@ def _builtin_tools(context: AgentExecutionContext, file_job: bool) -> list[dict[
                 }
             )
     return result
+
+
+def _add_source_tools(
+    context: AgentExecutionContext, effective: list[dict[str, Any]], rows: list[dict[str, str]]
+) -> None:
+    for contract in (branch_contract, source_lookup):
+        if not contract.eligible(
+            context.retrieved_context.get("code_source"),
+            {
+                item.tool_name
+                for item in context.mcp_bindings
+                if item.server_code == "knowledge-mcp"
+            },
+        ):
+            continue
+        effective.append(
+            {
+                "server_code": "knowledge-mcp",
+                "tool_name": contract.NAME,
+                "sdk_tool_name": contract.SDK_NAME,
+                "origin": "runtime_derived",
+                "schema_hash": tool_schema_hash(contract.SCHEMA),
+                "authorization_status": "ALLOWED",
+                "dependency_tool_name": "knowledge_svn_update",
+            }
+        )
+        rows.append(
+            {
+                "server_code": "knowledge-mcp",
+                "tool_name": contract.NAME,
+                "status": "RUNTIME_DERIVED",
+            }
+        )

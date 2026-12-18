@@ -289,3 +289,70 @@ def test_analysis_executor_preserves_failed_heartbeat_reason(
     assert stopped["state"] == "failed" and stopped["error_code"] == expected
     assert "private" not in str(stopped)
     assert store.require_reader(ctx, analysis["id"])["read_released_at"] is None
+
+
+@pytest.mark.parametrize("revision,expected", [(100, "a"), (101, "b")])
+def test_only_update_publishes_before_transfer_to_reader(tmp_path, monkeypatch, revision, expected):
+    from types import SimpleNamespace
+    from app.modules.knowledge.infrastructure import (
+        code_source_index_builder as builder,
+        code_operation_executor as execution,
+    )
+
+    runtime = container()
+    try:
+        _, source, checkout, root = code_configuration(runtime, tmp_path)
+        store = CodeOperationStore(runtime.database, authorize=lambda _: None)
+        ctx = analysis_context(runtime, source, checkout, revision=revision)
+        store.db.execute(
+            f"UPDATE {store.t('code_checkout')} SET source_index_sha256=?", ("a" * 64,)
+        )
+        analysis = store.begin(ctx, "start")
+        op = store.db.execute_one(
+            f"SELECT id FROM {store.t('code_svn_operation')} WHERE analysis_id=?", (analysis["id"],)
+        )
+        worker = execution.CodeOperationExecutor(
+            store,
+            CodeResultBuffer(),
+            owner="worker",
+            registry_file=tmp_path / "unused",
+            auth_root=tmp_path,
+            checkout_root=root,
+            stopped=lambda: False,
+        )
+        monkeypatch.setattr(
+            worker,
+            "_client",
+            lambda *_: nullcontext(
+                SimpleNamespace(source=SimpleNamespace(preflight=lambda _: None))
+            ),
+        )
+        monkeypatch.setattr(
+            execution,
+            "SvnWorkingCopy",
+            lambda *a, **kw: SimpleNamespace(
+                inspect=lambda rev: dict(operative_revision=rev),
+                update=lambda rev, timeout: dict(operative_revision=rev),
+            ),
+        )
+        publications = []
+
+        def refresh(root, row, verified, check, seconds):
+            assert 0 < seconds <= 10
+            check()
+            assert row["writer_operation_id"] == op["id"] and verified["operative_revision"] == 101
+            assert row["source_index_sha256"] == "a" * 64 and row["generation"] == 1
+            publications.append(1)
+            return "b" * 64
+
+        monkeypatch.setattr(builder, "refresh", refresh)
+        worker.execute(op["id"])
+        assert len(publications) == int(revision == 101)
+        result = store.row("code_checkout", checkout["id"])
+        assert result["source_index_sha256"] == expected * 64 and not result["writer_operation_id"]
+        assert store.require_reader(ctx, analysis["id"])["generation"] == result["generation"]
+        with pytest.raises(CodeKnowledgeError):
+            worker.execute(op["id"])
+        assert len(publications) == int(revision == 101)
+    finally:
+        runtime.database.close()

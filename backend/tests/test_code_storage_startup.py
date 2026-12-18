@@ -221,7 +221,9 @@ def test_real_compose_missing_directories_restart_and_failure_gate(tmp_path, inv
         yaml.safe_load(COMPOSE.read_text())["services"]["code-storage-init"]
     )
     initializer.pop("build")
-    initializer["image"] = "enterprise-agent/code-storage-init:compat-check"
+    initializer["image"] = os.getenv(
+        "CODE_STORAGE_INIT_IMAGE", "enterprise-agent/code-storage-init:compat-check"
+    )
     initializer["environment"] = {
         "CODE_INIT_STATE_HOST_PATH": str(state),
     }
@@ -309,7 +311,9 @@ def test_real_compose_named_volume_initializer_readers_and_recreation(tmp_path):
         yaml.safe_load(COMPOSE.read_text())["services"]["code-storage-init"]
     )
     initializer.pop("build")
-    initializer["image"] = "enterprise-agent/code-storage-init:compat-check"
+    initializer["image"] = os.getenv(
+        "CODE_STORAGE_INIT_IMAGE", "enterprise-agent/code-storage-init:compat-check"
+    )
     initializer["environment"] = {"CODE_INIT_STATE_HOST_PATH": str(state)}
     initializer["volumes"][1]["source"] = str(state)
     services = {"code-storage-init": initializer}
@@ -319,6 +323,9 @@ def test_real_compose_named_volume_initializer_readers_and_recreation(tmp_path):
         "command": [
             "import os; from pathlib import Path; os.umask(0o027); "
             "p=Path('/input/保留 source.txt'); "
+            "i=Path('/input/.source-index/fixture'); i.mkdir(parents=True,exist_ok=True); "
+            "q=i/'preserve.db'; q.write_bytes(b'derived') if not q.exists() else None; "
+            "assert q.read_bytes()==b'derived'; "
             "p.write_text('synthetic preserved content') if not p.exists() else "
             "None; assert p.read_text() == 'synthetic preserved content'"
         ],
@@ -346,6 +353,7 @@ def test_real_compose_named_volume_initializer_readers_and_recreation(tmp_path):
         reader["command"] = [
             "import os; from pathlib import Path; "
             "assert os.statvfs('/input').f_flag & os.ST_RDONLY; "
+            "assert Path('/input/.source-index/fixture/preserve.db').read_bytes()==b'derived'; "
             "assert Path('/input/保留 source.txt').read_text() == 'synthetic preserved content'"
         ]
         services[name] = reader
@@ -418,6 +426,8 @@ def test_controller_bundled_compose_secret_fallbacks(values, expected):
                 image,
                 "-i",
                 "PATH=/usr/local/bin:/usr/bin:/bin",
+                "BROWSER_EVIDENCE_STORAGE_ENV_FILE=/dev/null",
+                "CODE_SOURCE_INDEX_ENABLED=true",
                 *(f"{key}={value}" for key, value in {**values, **explicit}.items()),
                 "docker",
                 "compose",
@@ -442,6 +452,10 @@ def test_controller_bundled_compose_secret_fallbacks(values, expected):
         assert result.returncode == 0, result.stderr
         assert '"HOME" variable is not set' not in result.stderr
         config = json.loads(result.stdout)
+        services = config["services"]
+        assert services["knowledge-sync"]["build"]["target"] == "knowledge-sync"
+        for name in ("knowledge-sync", "python-agent-runtime-a", "python-agent-runtime-b"):
+            assert services[name]["environment"]["CODE_SOURCE_INDEX_ENABLED"] == "true"
         assert config["secrets"]["code_runtime_bootstrap_token"]["file"].endswith(
             expected + "/code-runtime-bootstrap-token"
         )

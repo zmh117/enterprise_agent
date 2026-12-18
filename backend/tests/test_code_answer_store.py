@@ -211,13 +211,24 @@ def test_invalid_outcome_claim_references_are_rejected(outcomes):
 
 
 @pytest.mark.parametrize(
-    "mutation", ["unread", "wrong_revision", "outside_scope", "unvalidated", "critical_unknown"]
+    "mutation",
+    [
+        "unread",
+        "symbol",
+        "fulltext",
+        "wrong_revision",
+        "outside_scope",
+        "unvalidated",
+        "critical_unknown",
+    ],
 )
 def test_supported_answers_reject_missing_or_wrong_evidence(workspace, mutation):
     _, store, _, _ = workspace
     ctx, analysis, result = prepared(workspace)
     if mutation == "unread":
         result["claims"][0]["evidence_ids"] = ["not-observed"]
+    elif mutation in {"symbol", "fulltext"}:
+        result["claims"][0]["evidence_ids"] = [mutation + "-index:src/Weight.cpp:2"]
     elif mutation == "critical_unknown":
         result["unknowns"] = [{"reason": "unknown"}]
     else:

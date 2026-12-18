@@ -120,6 +120,7 @@ def test_repository_migration_catalog_has_unique_ordered_versions_and_checksums(
         ("170", "170_browser_live_job_page.sql"),
         ("171", "171_browser_site_scope.sql"),
         ("172", "172_archive_managed_channels.sql"),
+        ("173", "173_checkout_source_index.sql"),
     ]
     assert all(len(item.checksum) == 64 for item in catalog)
     assert [item.version for item in deployable_migration_catalog(catalog)] == [
@@ -196,6 +197,7 @@ def test_repository_migration_catalog_has_unique_ordered_versions_and_checksums(
         "170",
         "171",
         "172",
+        "173",
     ]
 
     manifest = load_legacy_manifest(default_migrations_dir() / LEGACY_MANIFEST_FILENAME)

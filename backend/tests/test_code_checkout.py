@@ -972,7 +972,11 @@ def test_admin_removes_unbound_checkout_and_reuses_name_without_reusing_identity
     preview = browse(management)
     operation = submit(management, preview)
     executor.execute(operation["id"])
+    from app.modules.knowledge.infrastructure.code_source_index import directory
+
     checkout_id = operation["checkout_id"]
+    folder = directory(root, checkout_id, create=True)
+    (folder / ("a" * 64 + ".db")).write_bytes(b"fixture")
     args = removal_args(management, checkout_id)
     with pytest.raises(PermissionDenied):
         jobs.submit_removal(**{**args, "actor_id": ""})
@@ -990,6 +994,7 @@ def test_admin_removes_unbound_checkout_and_reuses_name_without_reusing_identity
     protected.write_text("keep")
     (root / "selected" / "link").symlink_to(protected.parent, target_is_directory=True)
     executor.execute(retire["id"])
+    assert not folder.exists()
     assert jobs.get(retire["id"])["state"] == "succeeded"
     assert jobs.submit_removal(**args)["id"] == retire["id"]
     assert not (root / "selected").exists()
@@ -1132,7 +1137,11 @@ def test_missing_checkout_retires_registration_without_removing_files(
     jobs, _, executor, _, _, root = management
     operation = submit(management, browse(management))
     executor.execute(operation["id"])
+    from app.modules.knowledge.infrastructure.code_source_index import directory
+
     checkout_id = operation["checkout_id"]
+    folder = directory(root, checkout_id, create=True)
+    (folder / ("a" * 64 + ".db")).write_bytes(b"fixture")
     (root / "selected").rename(root / "moved-outside-registration")
     if unverified:
         jobs.db.execute(
@@ -1150,6 +1159,7 @@ def test_missing_checkout_retires_registration_without_removing_files(
         **removal_args(management, checkout_id), missing_only=missing_only
     )
     executor.execute(removal["id"])
+    assert not folder.exists()
     result = jobs.get(removal["id"])
     assert result["state"] == "succeeded"
     assert result["result"] == {"directory_already_absent": True, "relative_dir": "selected"}

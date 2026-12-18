@@ -50,6 +50,23 @@ class CodeCheckoutStore:
             raise CodeKnowledgeError("CODE_OBJECT_NOT_FOUND")
         return row
 
+    def require_idle(self, current: dict[str, Any]) -> None:
+        """Call under the checkout row lock before exclusive maintenance."""
+        if (
+            current["writer_operation_id"]
+            or self.db.execute_one(
+                f"SELECT id FROM {self.t('code_analysis')} WHERE checkout_id=? AND "
+                "(closed_at IS NULL OR (read_acquired_at IS NOT NULL AND read_released_at IS NULL)) LIMIT 1",
+                (current["id"],),
+            )
+            or self.db.execute_one(
+                f"SELECT id FROM {self.t('code_svn_operation')} WHERE checkout_id=? AND "
+                "(state IN ('queued','running') OR (started_at IS NOT NULL AND quiesced_at IS NULL)) LIMIT 1",
+                (current["id"],),
+            )
+        ):
+            raise CodeKnowledgeError("WORKSPACE_BUSY")
+
     def register_repository(self, repository_uuid: str, branch: str, root_url: str) -> str:
         branch = code_path(branch.strip("/"), root=True)
         try:

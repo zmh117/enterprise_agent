@@ -14,8 +14,9 @@ from app.python_runtime.file_mcp_bridge import safe_meta
 
 from app.modules.knowledge.domain.code_answers import code_path
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
-from app.python_runtime.code_checkout_reader import CodeCheckoutReader
+from app.modules.knowledge.infrastructure.code_checkout_reader import CodeCheckoutReader
 from app.python_runtime.code_investigation import CodeInvestigation
+from app.python_runtime import source_lookup
 from app.python_runtime.code_source_search import SourceSearchBatch
 from app.python_runtime.code_search_options import search_options
 from app.python_runtime.code_answer_finalization import CodeAnswerFinalization, CriticalReview
@@ -75,6 +76,16 @@ class CodeSourceMount:
         self._stop = Event()
         self._monitor: Thread | None = None
         self.sandbox: JobSandbox | None = None
+        self.symbol_metrics = {
+            "calls": 0,
+            "duration_ms": 0,
+            "matches": 0,
+            "unavailable": 0,
+            "partial": 0,
+            "cancelled": 0,
+            "truncated": 0,
+            "failed": 0,
+        }
         self.search_lock = asyncio.Lock()
         self.searches: dict[str, SourceSearchBatch] = {}
         self._started: dict[str, float] = {}
@@ -281,6 +292,7 @@ class CodeSourceMount:
         try:
             if batch is not None:
                 self._metrics[call_id].update(
+                    index_truncated=int(bool(batch.stopped_reason)),
                     scanned_files=batch.scanned,
                     reused_files=batch.reused_files,
                     verified_files=batch.scanned - batch.reused_files,
@@ -323,6 +335,9 @@ class CodeSourceMount:
         task = asyncio.create_task(asyncio.to_thread(batch.prepare, args["path"]))
         try:
             return await asyncio.shield(task)
+        except CodeKnowledgeError as exc:
+            self._stop_on_integrity_failure(exc)
+            raise
         except asyncio.CancelledError:
             cancelled.set()
             try:
@@ -439,6 +454,58 @@ class CodeSourceMount:
         finally:
             await self.failed(call_id)
 
+    async def lookup_symbol(
+        self, arguments: dict[str, Any], check: Callable[[], None]
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        async with self.condition:
+            if (
+                self.closing
+                or self.reader is None
+                or self.grant is None
+                or len(self.pending) >= 4
+                or (self.parallel is not None and self.parallel.active)
+            ):
+                raise CodeKnowledgeError("CODE_READ_GRANT_REQUIRED")
+            from uuid import uuid4
+
+            call_id = "symbol-" + uuid4().hex
+            self.pending[call_id] = {"tool": source_lookup.NAME}
+            reader = self.reader
+        metrics = self.symbol_metrics
+        metrics["calls"] += 1
+        try:
+            await _tracked_io(self._recheck)
+            result = await _tracked_io(source_lookup.lookup, reader, arguments, check)
+            await _tracked_io(self._recheck)
+            check()
+            if self.closing:
+                raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
+            metrics["matches"] += len(result["matches"])
+            metrics["truncated"] += int(result["truncated"])
+            metrics["unavailable"] += int(result["status"] == "unavailable")
+            metrics["partial"] += int(result["status"] == "partial")
+            return result
+        except asyncio.CancelledError:
+            metrics["cancelled"] += 1
+            raise
+        except CodeKnowledgeError as exc:
+            metrics["failed"] += 1
+            self._stop_on_integrity_failure(exc)
+            raise
+        finally:
+            metrics["duration_ms"] += round((time.monotonic() - started) * 1000)
+            async with self.condition:
+                self.pending.pop(call_id, None)
+                self.condition.notify_all()
+
+    def _stop_on_integrity_failure(self, exc: CodeKnowledgeError) -> None:
+        if exc.code.startswith(
+            ("CODE_CHECKOUT_", "code_source_changed", "code_source_unreadable_or_link")
+        ):
+            self.closing = True
+            self.answers.unavailable = True
+
     async def before_mcp(self, name: str, arguments: dict[str, Any]) -> None:
         if self.parallel is not None and self.parallel.active:
             raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
@@ -462,15 +529,17 @@ class CodeSourceMount:
                 return
             if self.grant is None or self.grant["analysis_id"] != arguments["analysis_id"]:
                 raise CodeKnowledgeError("CODE_ANALYSIS_MISMATCH")
+            if self.answers.unavailable:
+                raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
             if self.critical_review is not None:
-                if self.answers.unavailable:
-                    raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
                 self.critical_review.check(
                     arguments,
                     can_review=not self.closing and not self.answers.reminded and not self.pending,
                 )
             self.closing = True
             await self.condition.wait_for(lambda: not self.pending)
+            if self.answers.unavailable:
+                raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
         while True:
             result = await asyncio.to_thread(
                 self.check, {"action": "quiesce", "analysis_id": arguments["analysis_id"]}

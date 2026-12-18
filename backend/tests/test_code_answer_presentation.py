@@ -32,6 +32,17 @@ def test_business_rules_reach_discovery_and_source_analysis(with_skill, source_b
     )
     prompt = build_system_prompt(context)
     assert prompt.count(CODE_ANSWER_PRESENTATION_INSTRUCTIONS) == 1
+    from app.python_runtime import source_lookup
+
+    assert source_lookup.NAME not in prompt
+    if source_bound:
+        enabled = build_system_prompt(
+            replace(
+                context,
+                effective_tool_names=(*context.effective_tool_names, source_lookup.SDK_NAME),
+            )
+        )
+        assert source_lookup.NAME in enabled and "Read 核验原文" in enabled
     assert "Cite actually used answers as code-answer:" not in prompt
     assert "证据位置与未知项" not in prompt
     assert "旧知识答案也须重述为业务解释" in prompt
@@ -68,6 +79,7 @@ def test_database_evidence_policy_matches_the_published_skill():
 def test_effects_must_be_traced_and_preserved_across_reuse():
     frozen = SkillLoader().freeze_versioned(("code-business-query",))
     for rules in (CODE_ANSWER_PRESENTATION_INSTRUCTIONS, frozen["code-business-query"]["content"]):
+        assert "查实际引用并 Read 核验原文" in rules and "定位结果不能作为证据" in rules
         assert "执行过程" in rules and "后台进程" in rules
         assert "只核实写入缓存" in rules and "不能断言已落库" in rules
         assert "提交成功" in rules and "回滚" in rules

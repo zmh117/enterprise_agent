@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from app.python_runtime import branch_contract
+from app.python_runtime import branch_contract, source_lookup
 from typing import Any
 
 from app.shared.mcp_server_policy import McpServerPolicy, mcp_sdk_server_alias
@@ -217,7 +217,7 @@ def _authorized_runtime_derived_tool(
     full_tool_name: str,
     request: dict[str, Any],
 ) -> str | None:
-    if full_tool_name == branch_contract.SDK_NAME:
+    if full_tool_name in {branch_contract.SDK_NAME, source_lookup.SDK_NAME}:
         source = ((request.get("prompt") or {}).get("retrieved_context") or {}).get("code_source")
         tools = {
             tool.get("tool_name")
@@ -225,7 +225,8 @@ def _authorized_runtime_derived_tool(
             if server.get("server_code") == "knowledge-mcp"
             for tool in server.get("tools") or []
         }
-        return branch_contract.NAME if branch_contract.eligible(source, tools) else None
+        contract = source_lookup if full_tool_name == source_lookup.SDK_NAME else branch_contract
+        return contract.NAME if contract.eligible(source, tools) else None
     derived = RUNTIME_DERIVED_TOOL_ALIASES.get(full_tool_name)
     if derived == "select_sandbox_output" and _file_commit_flow_is_frozen(request):
         return derived

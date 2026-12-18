@@ -563,6 +563,7 @@ services:
       FILE_PRINCIPAL_REFRESH_SKEW_SECONDS: "60"
       PYTHON_AGENT_RUNTIME_SANDBOX_ROOT: /tmp/python-agent-runtime/sandboxes
       CODE_CHECKOUT_ROOT: /var/lib/code-svn/checkout
+      CODE_SOURCE_INDEX_ENABLED: ${CODE_SOURCE_INDEX_ENABLED:-false}
       SERVICE_PRINCIPAL_ENABLED: "true"
       CODE_RUNTIME_BOOTSTRAP_TOKEN_FILE: /run/secrets/code_runtime_bootstrap_token
       PYTHON_AGENT_RUNTIME_SANDBOX_CAPACITY_BYTES: ${AGENT_RUNTIME_SANDBOX_CAPACITY_BYTES:-536870912}
@@ -1407,7 +1408,7 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
-      target: ones-mcp
+      target: knowledge-sync
       args:
         BUILD_SOURCE_REVISION: ${BUILD_SOURCE_REVISION:-local-dev}
         BUILD_ID: ${BUILD_ID:-local-dev}
@@ -1428,6 +1429,7 @@ services:
       CODE_CHECKOUT_REGISTRY_FILE: /etc/code-svn/checkout.json
       CODE_SVN_AUTH_ROOT: /run/code-svn-auth
       CODE_CHECKOUT_ROOT: /var/lib/code-svn/checkout
+      CODE_SOURCE_INDEX_ENABLED: ${CODE_SOURCE_INDEX_ENABLED:-false}
       PRINCIPAL_JWKS_FILE: /run/secrets/principal_jwks
     secrets:
     - app_config_master_key
@@ -1497,7 +1499,7 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
-      target: ones-mcp
+      target: knowledge-sync
       args:
         BUILD_SOURCE_REVISION: ${BUILD_SOURCE_REVISION:-local-dev}
         BUILD_ID: ${BUILD_ID:-local-dev}

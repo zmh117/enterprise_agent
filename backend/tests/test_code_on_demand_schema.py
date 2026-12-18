@@ -123,3 +123,29 @@ def test_new_structure_rejects_cross_source_checkout_binding(tmp_path):
         assert runtime.database.execute("PRAGMA foreign_key_check") == []
     finally:
         runtime.database.close()
+
+
+def verify_index_upgrade(db, tmp_path):
+    import psycopg
+    from backend.tests.test_schema_migration_runtime import _migrations_through
+    from app.modules.knowledge.infrastructure.code_checkout_store import CodeCheckoutStore
+
+    Migrator(db, _migrations_through(tmp_path, "172"), migrator_build="before-index").run()
+    store = CodeCheckoutStore(db)
+    source = store.register_repository(
+        "00000000-0000-0000-0000-000000000002", "trunk", "https://svn.invalid"
+    )
+    item = store.reserve_checkout(source_id=source, relative_dir="sample", selected_paths=["src"])
+    Migrator(db, default_migrations_dir(), migrator_build="after-index").run()
+    assert store.row("code_checkout", item["id"]) == dict(item, source_index_sha256=None)
+    for value in ["short", "z" * 64]:
+        with pytest.raises((sqlite3.IntegrityError, psycopg.errors.CheckViolation)):
+            db.execute(f"UPDATE {store.t('code_checkout')} SET source_index_sha256=?", (value,))
+
+
+def test_checkout_index_upgrade_sqlite(tmp_path):
+    db = Database("sqlite:///:memory:")
+    try:
+        verify_index_upgrade(db, tmp_path)
+    finally:
+        db.close()

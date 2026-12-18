@@ -292,6 +292,9 @@ def test_derived_tool_and_prompt_contract(monkeypatch, limit, capable, registere
     from app.shared.build_identity import BuildIdentity
 
     monkeypatch.setenv("CODE_INVESTIGATION_BRANCHES", limit)
+    from app.python_runtime import source_lookup
+
+    monkeypatch.setenv("CODE_SOURCE_INDEX_ENABLED", "true")
     identity = BuildIdentity("runtime", "local", "probe", "linux/arm64")
     source = {"code_source": {"contract": "code-source-capability/v3"}} if capable else {}
     tools = [
@@ -310,6 +313,7 @@ def test_derived_tool_and_prompt_contract(monkeypatch, limit, capable, registere
         context, file_live=None, runtime_build_identity=identity
     )
     assert observed["status"] == "MATCH"
+    assert (source_lookup.SDK_NAME in observed["prompt"]["declared_tools"]) == capable
     assert (contract.SDK_NAME in observed["prompt"]["declared_tools"]) == registered
     assert [
         t["origin"] for t in observed["effective_tools"] if t["tool_name"] == contract.NAME
@@ -326,6 +330,12 @@ def test_derived_tool_and_prompt_contract(monkeypatch, limit, capable, registere
     )[0]
     assert (event["tool_name"] == contract.NAME) == registered
     tools.pop()
+    assert (
+        source_lookup.SDK_NAME
+        not in build_tool_contract_observation(
+            context, file_live=None, runtime_build_identity=identity
+        )["prompt"]["declared_tools"]
+    )
     assert (
         contract.SDK_NAME
         not in build_tool_contract_observation(

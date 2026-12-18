@@ -537,3 +537,9 @@ def test_concurrent_admin_checkout_removal_claim_and_worker_cleanup(
     assert jobs.get(operation)["state"] == "succeeded"
     assert not (root / "unused").exists()
     assert (root / "mes").is_dir()
+
+
+def test_checkout_index_upgrade_postgres(database, tmp_path):
+    from backend.tests.test_code_on_demand_schema import verify_index_upgrade
+
+    verify_index_upgrade(database, tmp_path)

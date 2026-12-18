@@ -4257,7 +4257,7 @@
       "object_type": "table",
       "table": "knowledge.code_checkout",
       "owner": "knowledge",
-      "semantics": "受管真实工作副本的唯一修改权与固定版本",
+      "semantics": "受管工作副本的唯一修改权、固定版本与可选源码索引摘要",
       "classification": "operational_coordination_fact",
       "canonical_source": "code-answer/v1；原 Job、已核实 SVN 来源及受管共享检出目录",
       "writers": [
@@ -4277,7 +4277,8 @@
         ]
       },
       "evidence_refs": [
-        "migration:160_replace_code_preextraction"
+        "migration:160_replace_code_preextraction",
+        "migration:173_checkout_source_index"
       ]
     },
     {

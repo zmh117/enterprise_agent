@@ -14,7 +14,9 @@ from app.python_runtime.code_search_options import search_options  # noqa: F401
 from typing import Any
 
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
-from app.python_runtime.code_checkout_reader import CodeCheckoutReader
+from app.modules.knowledge.infrastructure.code_checkout_reader import CodeCheckoutReader
+from app.python_runtime import source_lookup
+from app.modules.knowledge.infrastructure import code_source_index
 from app.python_runtime.code_investigation import CodeInvestigation
 from app.python_runtime.job_sandbox import JobSandbox, JobSandboxError
 
@@ -262,6 +264,10 @@ class SourceSearchBatch:
     def _scan(self, path: str, deadline: float, load: Callable[[str], bytes]) -> None:
         pending: list[tuple[str, bytes]] = []
         pending_bytes = 0
+        excluded = source_lookup.exclusions(
+            self.reader, path, self._literals(), self.check, deadline, self.navigation_metrics
+        )
+        self.navigation_metrics["index_excluded"] = 0
         for candidate in self.reader.search_candidates(
             path, self.options["glob"], type_patterns=self.options["type_globs"]
         ):
@@ -275,6 +281,12 @@ class SourceSearchBatch:
             if candidate is None:
                 continue
             try:
+                if candidate in excluded and code_source_index.unchanged(
+                    self.reader.root, candidate, *excluded[candidate]
+                ):
+                    self.navigation_metrics["index_excluded"] += 1
+                    self.last_path = candidate
+                    continue
                 hits = self.reader.index_hits
                 raw = load(candidate)
             except CodeKnowledgeError as exc:
@@ -368,13 +380,14 @@ class SourceSearchBatch:
             "appliedLimit": limit,
             "appliedOffset": 0,
         }
+        covered_files = self.scanned + self.navigation_metrics.get("index_excluded", 0)
         advice = ""
         if progress is not None:
             shown = list(dict.fromkeys(output["filenames"] or row_files[: len(rows)]))
             locations = [(name, line) for name in shown for line in self.locations.get(name, [])]
             advice = progress.search(
                 self.options,
-                self.scanned,
+                covered_files,
                 locations,
                 truncated or bool(self.skipped),
                 terms=self.term_lines,
@@ -387,7 +400,7 @@ class SourceSearchBatch:
                 "updatedToolOutput": output,
                 "additionalContext": (
                     f"仅定位 SVN r{self.reader.grant['revision']} "
-                    f"searched_files={self.scanned}; batches={self.batches}; retained_matches={len(self.paths)}; "
+                    f"searched_files={covered_files}; batches={self.batches}; retained_matches={len(self.paths)}; "
                     f"skipped_nontext_or_oversized={self.skipped}; stopped_reason={self.stopped_reason or 'none'}; "
                     f"last_safe_path={self.last_path}; corrections={self.options['corrections']}; "
                     f"possibly_truncated={str(truncated).lower()}; complete={str(not truncated and not self.skipped).lower()}. "

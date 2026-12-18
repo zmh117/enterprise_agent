@@ -149,6 +149,13 @@ def remove_checkout(
                 ),
             )
     heartbeat.check()
+    from app.modules.knowledge.infrastructure.code_source_index_builder import cleanup
+
+    try:
+        cleanup(root, checkout_id)
+    except (OSError, ValueError):
+        raise CodeKnowledgeError("CODE_CHECKOUT_REMOVE_FAILED") from None
+    heartbeat.check()
     if not already_absent and _entry_exists(staged):
         shutil.rmtree(staged)
     heartbeat.finish()
@@ -167,7 +174,7 @@ def remove_checkout(
             **claim,
         )
         store.db.execute(
-            f"UPDATE {store.t('code_checkout')} SET state='retired',root_key=?,physical_key=NULL,"
+            f"UPDATE {store.t('code_checkout')} SET state='retired',root_key=?,physical_key=NULL,source_index_sha256=NULL,"
             "writer_operation_id=NULL,invalid_reason=NULL,updated_at=? WHERE id=?",
             ("retired/" + checkout_id, timestamp(database_now(store.db)), checkout_id),
         )

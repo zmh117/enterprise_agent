@@ -230,10 +230,26 @@ class CodeManagementExecutor:
             "checkout_id": checkout["id"],
             "relative_dir": checkout["relative_dir"],
         }
+        from app.modules.knowledge.domain.code_answers import utc_time
+        from app.modules.knowledge.infrastructure.code_source_index_builder import refresh
+
+        remaining = (utc_time(row["deadline_at"]) - database_now(self.store.db)).total_seconds()
+        index_sha = refresh(
+            self.checkout_root,
+            dict(checkout, physical_key=physical),
+            verified,
+            heartbeat.check,
+            min(180.0, remaining - 5),
+        )
         progress("register")
         heartbeat.finish()
         with self.store.db.unit_of_work():
-            self.store.row("code_checkout", checkout["id"], lock=True)
+            current = self.store.row("code_checkout", checkout["id"], lock=True)
+            if (
+                current["generation"] != row["checkout_generation"]
+                or current["writer_operation_id"] != row["id"]
+            ):
+                raise CodeKnowledgeError("CODE_OPERATION_LEASE_LOST")
             self.store.check_claim(row["id"], owner=self.owner, claim=row["claim_version"])
             identity = self.store.identify_reserved_checkout(
                 checkout["id"], root=self.checkout_root, operation_id=row["id"]
@@ -250,8 +266,8 @@ class CodeManagementExecutor:
             )
             stamp = timestamp(database_now(self.store.db))
             self.store.db.execute(
-                f"UPDATE {self.store.t('code_checkout')} SET state='ready',verified_revision=?,verified_at=?,writer_operation_id=NULL,updated_at=? WHERE id=?",
-                (row["target_revision"], stamp, stamp, checkout["id"]),
+                f"UPDATE {self.store.t('code_checkout')} SET state='ready',verified_revision=?,verified_at=?,writer_operation_id=NULL,source_index_sha256=?,updated_at=? WHERE id=?",
+                (row["target_revision"], stamp, index_sha, stamp, checkout["id"]),
             )
 
 

@@ -35,6 +35,7 @@ def code_path(value: Any, *, root: bool = False) -> str:
         or "\\" in value
         or any(ord(c) < 32 for c in value)
         or value.startswith(("/", "-"))
+        or value.split("/", 1)[0].casefold() == ".source-index"
         or any(p in {"", ".", ".."} or p.casefold() == ".svn" for p in value.split("/"))
         or ":" in value
     ):

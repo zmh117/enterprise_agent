@@ -21,7 +21,13 @@ def test_sync_is_managed_default_worker_with_shared_platform_database():
     service = config["services"]["knowledge-sync"]
     assert not service.get("profiles")
     assert service["command"] == ["python", "-m", "app.cli.knowledge_sync_worker"]
-    assert service["build"]["target"] == "ones-mcp"
+    assert service["build"]["target"] == "knowledge-sync"
+    assert config["services"]["knowledge-check"]["build"]["target"] == "knowledge-sync"
+    for name in ("knowledge-sync", "python-agent-runtime-a", "python-agent-runtime-b"):
+        assert (
+            config["services"][name]["environment"]["CODE_SOURCE_INDEX_ENABLED"]
+            == "${CODE_SOURCE_INDEX_ENABLED:-false}"
+        )
     assert service["environment"]["KNOWLEDGE_SYNC_ENABLED"] == "true"
     assert service["environment"]["DATABASE_DSN"] == config["x-database-env"]["DATABASE_DSN"]
     assert set(service["networks"]) == {"knowledge-managed", "provider-egress"}

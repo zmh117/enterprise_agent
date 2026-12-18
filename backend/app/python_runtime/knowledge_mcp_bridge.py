@@ -25,7 +25,7 @@ from app.shared.knowledge_tool_contracts import KNOWLEDGE_TOOL_CONTRACTS
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
 from app.shared.principal_token_contract import MAX_PRINCIPAL_TOKEN_BYTES
 from app.shared.tool_contract import cli_input_schema, tool_schema_hash
-from app.python_runtime import branch_contract
+from app.python_runtime import branch_contract, source_lookup
 from app.python_runtime.file_mcp_bridge import call_tool_result, safe_meta
 from app.shared.knowledge_tool_errors import error_payload, input_issues
 
@@ -80,6 +80,9 @@ class KnowledgeMcpBridge:
         self._principal_failure = ""
         self._client = httpx.AsyncClient(
             transport=transport, trust_env=False, follow_redirects=False
+        )
+        self.symbol_enabled = source_lookup.eligible(
+            getattr(source_guard, "capability", None), set(self.frozen)
         )
         self.server = self._build_server(sdk)
         # SDK/CLI 等待本地派发可跨过单次检索上限；真正的 HTTP 仍最多 360 秒。
@@ -189,7 +192,7 @@ class KnowledgeMcpBridge:
                 raise ValueError("Unsupported knowledge protocol")
             result = types.ListToolsResult.model_validate(await self._rpc("tools/list", {}))
             live = {tool.name: tool_schema_hash(tool.input_schema) for tool in result.tools}
-            if branch_contract.NAME in live:
+            if branch_contract.NAME in live or source_lookup.NAME in live:
                 raise ValueError("Remote tool conflicts with reserved investigation tool")
             if result.next_cursor is not None or len(live) != len(result.tools):
                 raise ValueError("Invalid knowledge tool directory")
@@ -234,6 +237,22 @@ class KnowledgeMcpBridge:
             self._principal_failure = "knowledge_principal_refresh_failed"
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+        if name == source_lookup.NAME:
+            if not self.symbol_enabled or self.source_guard is None:
+                return _error("knowledge_job_denied")
+            try:
+                self._check()
+                result = await self._bounded(
+                    self.source_guard.lookup_symbol(arguments, self._check)
+                )
+                return call_tool_result(
+                    content=[
+                        types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))
+                    ],
+                    is_error=False,
+                )
+            except (CodeKnowledgeError, _Stopped):
+                return _error("knowledge_job_denied")
         if name == branch_contract.NAME:
             batch = getattr(self.source_guard, "parallel", None)
             if batch is None or not branch_contract.DEPENDENCIES.issubset(self.frozen):
@@ -356,6 +375,16 @@ class KnowledgeMcpBridge:
     def _build_server(self, sdk: Any) -> Any:
         def visible() -> list[types.Tool]:
             derived = []
+            if self.symbol_enabled:
+                derived.append(
+                    types.Tool.model_validate(
+                        {
+                            "name": source_lookup.NAME,
+                            "description": source_lookup.DESCRIPTION,
+                            "inputSchema": source_lookup.SCHEMA,
+                        }
+                    )
+                )
             if getattr(
                 self.source_guard, "parallel", None
             ) is not None and branch_contract.DEPENDENCIES.issubset(self.frozen):

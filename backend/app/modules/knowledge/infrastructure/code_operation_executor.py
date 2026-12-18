@@ -90,9 +90,30 @@ class CodeOperationExecutor:
                     if operation["operation_kind"] == "update"
                     else working.inspect(context.revision)
                 )
+                index_sha = None
+                if operation["operation_kind"] == "update":
+                    from app.modules.knowledge.infrastructure.code_source_index_builder import (
+                        refresh,
+                    )
+
+                    remaining = (
+                        utc_time(operation["deadline_at"]) - database_now(store.db)
+                    ).total_seconds()
+                    index_sha = refresh(
+                        self.checkout_root,
+                        checkout,
+                        result,
+                        heartbeat.check,
+                        min(10.0, remaining - 5),
+                    )
                 heartbeat.finish()
                 store.confirm_reading(
-                    context, operation_id, owner=self.owner, claim=claim, metadata=result
+                    context,
+                    operation_id,
+                    owner=self.owner,
+                    claim=claim,
+                    metadata=result,
+                    source_index_sha256=index_sha,
                 )
                 return
             result = self._history(operation, source, arguments, context)

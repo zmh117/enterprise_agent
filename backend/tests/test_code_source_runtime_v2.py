@@ -89,6 +89,15 @@ def test_grant_is_frozen_to_original_invocation_and_shared_reader(source_grant):
     result = grant.check_invocation({**binding, "action": "grant", "analysis_id": analysis["id"]})
     assert result["revision"] == 100 and result["directory"] == "mes"
     assert "manifest" not in str(result) and "files" not in result
+    assert result["source_index_sha256"] is None and "source_index_sha256" not in str(capability)
+    grant.database.execute(
+        f"UPDATE {grant.store.t('code_checkout')} SET source_index_sha256=? WHERE id=?",
+        ("f" * 64, ctx.checkout_id),
+    )
+    issued = grant.check_invocation({**binding, "action": "grant", "analysis_id": analysis["id"]})
+    assert (
+        issued["source_index_sha256"] == "f" * 64 and grant.check_invocation(binding) == capability
+    )
     with pytest.raises(CodeKnowledgeError):
         grant.check_invocation({**binding, "action": "grant", "analysis_id": "other"})
     grant.store.revoke(ctx, analysis["id"])

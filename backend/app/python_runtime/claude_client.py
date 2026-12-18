@@ -27,7 +27,7 @@ from app.modules.model_connection.domain import (
     ANTHROPIC_COMPATIBLE_PROTOCOL,
     ModelRuntimeBinding,
 )
-from app.python_runtime import branch_contract
+from app.python_runtime import branch_contract, source_lookup
 from app.python_runtime.source_branches import SourceBranches, combine_accounting
 from app.python_runtime.browser_answer import BrowserAnswer, observe_partial
 from app.python_runtime.error_mapper import (
@@ -313,6 +313,10 @@ class ClaudeSdkClient:
             review = CriticalReview(turn_budget, tool_call_budget, knowledge.deadline)
             sandbox.source_mount.critical_review = review
             run_audit_recorder.audit["usage"]["critical_review"] = review.metrics
+            if source_lookup.SDK_NAME in runtime_context.effective_tool_names:
+                run_audit_recorder.audit["usage"]["source_symbols"] = (
+                    sandbox.source_mount.symbol_metrics
+                )
             run_audit_recorder.audit["usage"]["branch_decision"] = {"status": "not_enabled"}
         if branch_contract.SDK_NAME in runtime_context.effective_tool_names:
             if not isinstance(sandbox.source_mount, CodeSourceMount) or knowledge is None:
@@ -1042,6 +1046,12 @@ def build_system_prompt(context: AgentExecutionContext) -> str:
                 "Do not generate a knowledge package or use general Agent/Task delegation. "
                 "提交前必须标注会改变业务结论的未知项 critical=true。收到 CODE_CRITICAL_REVIEW_REQUIRED 时，"
                 "仅针对这些缺口补查一次并 Read 核验，按真实证据重新提交，仍未解决必须保留未知和 partial 或 conflicted。"
+                + (
+                    "有精确符号时可调用 lookup_source_symbol 定位定义和声明。"
+                    "重载、宏、虚调用和跨端映射必须用 Grep 查实际引用并 Read 核验。不要用空结果排除实现或用定位结果充当证据。"
+                    if source_lookup.SDK_NAME in declared_tools
+                    else ""
+                )
                 + (
                     f"当前允许一次 investigate_source_branches，最多 {branch_contract.branch_limit()} 个分支。"
                     "取得授权并定位入口后，若有多模块、多个独立条件或成功与失败路径，下一轮只调用并行工具拆分核验。"

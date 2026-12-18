@@ -243,6 +243,7 @@ class CodeSourceGrant:
                 generation=reader["generation"],
                 directory=checkout["relative_dir"],
                 physical_key=checkout["physical_key"],
+                source_index_sha256=checkout.get("source_index_sha256"),
                 selected_paths=json_value(checkout["selected_paths_json"]),
                 allowed_paths=sources[0]["allowed_paths"],
                 deadline_at=context.deadline_at,

@@ -205,6 +205,7 @@ class CodeAnalysisStore(CodeCheckoutStore):
         owner: str,
         claim: int,
         metadata: dict[str, Any] | None = None,
+        source_index_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Worker calls only after real SVN validation and child-process quiescence."""
         with self.db.unit_of_work():
@@ -229,7 +230,8 @@ class CodeAnalysisStore(CodeCheckoutStore):
             ):
                 raise CodeKnowledgeError("CODE_CHECKOUT_CHANGED")
             if (
-                checkout["writer_operation_id"] not in (None, operation_id)
+                checkout["writer_operation_id"]
+                != (operation_id if operation["operation_kind"] == "update" else None)
                 or analysis["state"] != "preparing"
             ):
                 raise CodeKnowledgeError("CODE_ANALYSIS_ENDED")
@@ -241,8 +243,16 @@ class CodeAnalysisStore(CodeCheckoutStore):
                 (stamp, lease, stamp, analysis["id"]),
             )
             self.db.execute(
-                f"UPDATE {self.t('code_checkout')} SET state='ready',verified_revision=?,verified_at=?,writer_operation_id=NULL,updated_at=? WHERE id=?",
-                (context.revision, stamp, stamp, checkout["id"]),
+                f"UPDATE {self.t('code_checkout')} SET state='ready',verified_revision=?,verified_at=?,writer_operation_id=NULL,source_index_sha256=?,updated_at=? WHERE id=?",
+                (
+                    context.revision,
+                    stamp,
+                    source_index_sha256
+                    if operation["operation_kind"] == "update"
+                    else checkout.get("source_index_sha256"),
+                    stamp,
+                    checkout["id"],
+                ),
             )
             self.db.execute(
                 f"UPDATE {self.t('code_svn_operation')} SET state='succeeded',quiesced_at=?,finished_at=?,updated_at=? WHERE id=?",

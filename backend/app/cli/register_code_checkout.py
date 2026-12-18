@@ -66,20 +66,7 @@ def register_existing(
             or json_value(current["selected_paths_json"]) != paths
         ):
             raise CodeKnowledgeError("CODE_CHECKOUT_IDENTITY_CHANGED")
-        if (
-            current["writer_operation_id"]
-            or db.execute_one(
-                f"SELECT id FROM {store.t('code_analysis')} WHERE checkout_id=? AND "
-                "(closed_at IS NULL OR (read_acquired_at IS NOT NULL AND read_released_at IS NULL)) LIMIT 1",
-                (checkout["id"],),
-            )
-            or db.execute_one(
-                f"SELECT id FROM {store.t('code_svn_operation')} WHERE checkout_id=? AND "
-                "(state IN ('queued','running') OR (started_at IS NOT NULL AND quiesced_at IS NULL)) LIMIT 1",
-                (checkout["id"],),
-            )
-        ):
-            raise CodeKnowledgeError("WORKSPACE_BUSY")
+        store.require_idle(current)
         before = local_identity(candidate)
         key = current["physical_key"]
         if repair_identity and not key.startswith(PREFIX):
@@ -90,15 +77,26 @@ def register_existing(
         if local_identity(candidate) != before:
             raise CodeKnowledgeError("CODE_CHECKOUT_IDENTITY_CHANGED")
         durable = persistent_identity(candidate, create=not key.startswith(PREFIX))
+        from app.modules.knowledge.infrastructure.code_source_index_builder import refresh
+
+        changed = int(durable != current["physical_key"])
+        sha = refresh(
+            root,
+            dict(current, physical_key=durable, generation=current["generation"] + changed),
+            verified,
+            lambda: None,
+            180,
+        )
         stamp = timestamp(database_now(db))
         db.execute(
             f"UPDATE {store.t('code_checkout')} SET state='ready',physical_key=?,generation=generation+?,"
-            "verified_revision=?,verified_at=?,invalid_reason=NULL,updated_at=? WHERE id=?",
+            "verified_revision=?,verified_at=?,source_index_sha256=?,invalid_reason=NULL,updated_at=? WHERE id=?",
             (
                 durable,
-                int(durable != current["physical_key"]),
+                changed,
                 verified["operative_revision"],
                 stamp,
+                sha,
                 stamp,
                 checkout["id"],
             ),

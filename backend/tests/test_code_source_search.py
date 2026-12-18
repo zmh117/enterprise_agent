@@ -513,7 +513,7 @@ def test_scan_budgets_return_explicit_incomplete_and_release_cache(
 
 
 def test_oversized_dependency_does_not_abort_search_or_weaken_direct_read(setup, monkeypatch):
-    import app.python_runtime.code_checkout_reader as reader_module
+    import app.modules.knowledge.infrastructure.code_checkout_reader as reader_module
     from app.python_runtime.code_tool_errors import code_tool_failure
 
     reader, sandbox, _ = setup
@@ -540,7 +540,7 @@ def test_oversized_dependency_does_not_abort_search_or_weaken_direct_read(setup,
 
 
 def test_literal_search_reuses_verified_content_but_detects_changed_files(setup, monkeypatch):
-    import app.python_runtime.code_checkout_reader as checkout
+    import app.modules.knowledge.infrastructure.code_checkout_reader as checkout
 
     reader, sandbox, _ = setup
     for n in range(35):
@@ -712,7 +712,7 @@ def test_read_defaults_remain_overridable_and_evidence_is_rechecked(setup, monke
 def test_index_reuses_large_verified_content_without_rereading_or_changing_proof(
     setup, monkeypatch
 ):
-    import app.python_runtime.code_checkout_reader as module
+    import app.modules.knowledge.infrastructure.code_checkout_reader as module
 
     reader, sandbox, mount = setup
     add_file(reader, "src/target.cpp", b"// header\n" * 1400 + b"late_test\n")
@@ -772,7 +772,7 @@ def test_warm_index_rechecks_file_pristine_grant_and_database(setup, change):
 
 
 def test_cache_full_and_warm_byte_budget_preserve_coverage(setup, monkeypatch):
-    import app.python_runtime.code_checkout_reader as module
+    import app.modules.knowledge.infrastructure.code_checkout_reader as module
     import app.python_runtime.code_source_search as search
 
     reader, sandbox, _ = setup
