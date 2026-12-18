@@ -43,6 +43,7 @@ def make_batch(setup, query):
 
     mount.check = check
     mount.answers.analyses[reader.grant["analysis_id"]] = {
+        "required_outcomes": [],
         "environment": "env-a",
         "knowledge_base_id": "kb",
     }
@@ -155,6 +156,11 @@ def test_parallel_results_have_separate_proofs_and_one_budget(setup, bad):  # no
             assert len({e["tool_call_id"] for e in batch.tool_events}) == 2
             assert "ignored" not in str(batch.tool_events)
             assert len(batch.summary) == 2 and reports[1]["evidence_ids"] == ["branch2_proof"], data
+            assert batch.mount.progress.progress_counts == (0, 0, 0)
+            assert not batch.mount.evidence and not batch.reviewed
+            batch.mount.resume_pending = True
+            summary, _ = await batch.mount.investigation_hint("Grep", {"path": "source/src"})
+            assert "branch1_proof" not in summary and "branch2_proof" not in summary
             if bad in {"forged", "missing"}:
                 assert "error" in reports[0]
             elif bad == "conflict":
@@ -421,7 +427,11 @@ def test_supported_save_requires_parent_review_after_join(setup):
         "analysis_id": analysis,
         "knowledge_base_id": "kb",
         "environment": "env-a",
-        "result": {"support_status": "supported", "claims": [{"evidence_ids": ids}]},
+        "result": {
+            "support_status": "supported",
+            "coverage": {},
+            "claims": [{"evidence_ids": ids}],
+        },
     }
 
     async def run():
@@ -793,5 +803,48 @@ def test_critical_review_does_not_loop_or_override_revocation(setup, case):
             await mount.before_mcp("knowledge_save_code_answer", args)
             assert mount.closing
         assert not review.metrics["prompted"]
+
+    asyncio.run(run())
+
+
+def test_parent_rereads_and_expands_exact_requested_window_after_join(setup):
+    batch = make_batch(setup, None)
+    mount = batch.mount
+
+    async def run():
+        await primary_read(mount, "early01")
+        batch.used = True
+        batch.reviewed.clear()
+        child = {}
+        hint = await primary_read(mount, "child01", child_proofs=child)
+        assert "early01_proof" not in hint and "child01_proof" in child
+        assert len(mount.evidence) == 1 and not batch.reviewed
+        with pytest.raises(CodeKnowledgeError, match="CODE_FILE_EVIDENCE_REQUIRED"):
+            await mount.before_mcp(
+                "knowledge_save_code_answer",
+                {
+                    "result": {
+                        "support_status": "supported",
+                        "claims": [{"evidence_ids": ["early01_proof", "child01_proof"]}],
+                    }
+                },
+            )
+        hint = await primary_read(mount, "parent1")
+        assert "early01_proof" in hint and "child01_proof" not in hint
+        assert batch.reviewed == {"parent1_proof"}
+        args = await mount.before_native(
+            "Read", {"file_path": "source/src/Review.cpp", "offset": 1, "limit": 3}, "parent2"
+        )
+        assert (args["offset"], args["limit"]) == (1, 3)
+        response = {
+            "type": "text",
+            "file": dict(
+                filePath=args["file_path"], content="", numLines=3, startLine=1, totalLines=3
+            ),
+        }
+        result = (await mount.after_native("parent2", response))["hookSpecificOutput"]
+        assert "return reject;" in result["updatedToolOutput"]["file"]["content"]
+        assert batch.reviewed == {"parent1_proof", "parent2_proof"}
+        assert mount.progress.progress_counts == (3, 1, 0)
 
     asyncio.run(run())

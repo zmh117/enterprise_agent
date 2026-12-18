@@ -15,6 +15,7 @@ READ_TOOLS = frozenset({"Read", "Glob", "Grep"})
 @dataclass
 class _Turn:
     identifiable: bool
+    ordinal: int
     tools: set[str] = field(default_factory=set)
     closed: bool = False
     charged: bool = False
@@ -29,7 +30,7 @@ class TurnBudget:
         self._children: list[TurnBudget] = []
         self._failure: NonRetryableExecutionError | None = None
         self._turns: dict[str, _Turn] = {}
-        self._tools: dict[str, str] = {}
+        self._tools: dict[str, tuple[str, int]] = {}
         self._current: str | None = None
         self._changed = asyncio.Event()
         self._charged = 0
@@ -75,7 +76,9 @@ class TurnBudget:
         if key not in self._turns:
             self._close_current()
             self._current = key
-        turn = self._turns.setdefault(key, _Turn(identifiable=identifiable))
+        turn = self._turns.setdefault(
+            key, _Turn(identifiable, len(self._turns) + 1 if identifiable else 0)
+        )
         blocks = sdk_value(body, "content") or []
         for block in blocks if isinstance(blocks, list) else []:
             kind = sdk_value(block, "type") or type(block).__name__
@@ -85,7 +88,7 @@ class TurnBudget:
             turn.tools.add(name)
             tool_id = sdk_value(block, "id")
             if isinstance(tool_id, str) and 0 < len(tool_id) <= 256:
-                self._tools[tool_id] = name
+                self._tools[tool_id] = (name, turn.ordinal)
         if not identifiable or turn.tools - self.exempt_tools or turn.closed:
             self._classify(turn)
         # A hook can arrive before this message is consumed. Wake it only after
@@ -93,6 +96,10 @@ class TurnBudget:
         self._changed.set()
         self._changed = asyncio.Event()
         self.raise_if_failed()
+
+    def tool_turn(self, tool_id: str) -> int:
+        """仅供统计，本执行流内匿名或未关联的轮次为零。"""
+        return self._tools.get(tool_id, ("", 0))[1]
 
     def _close_current(self) -> None:
         if self._current is not None:
@@ -131,7 +138,7 @@ class TurnBudget:
             if not tool_id:
                 raise ValueError("missing tool identity")
             await asyncio.wait_for(wait_for_message(), timeout=5)
-            if self._tools[tool_id] != name:
+            if self._tools[tool_id][0] != name:
                 raise ValueError("tool identity mismatch")
         except (TimeoutError, ValueError):
             self.failure = NonRetryableExecutionError(

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -187,7 +188,7 @@ def stats(rows):
     result = {}
     for key in rows[0]:
         values = sorted(r[key] for r in rows)
-        result[key] = [round(values[14], 2), round(values[28], 2)]
+        result[key] = [round(statistics.median(values), 2), round(values[28], 2)]
     return result
 
 
@@ -207,6 +208,48 @@ async def cancel(mount):
     assert not mount.pending and not mount.search_lock.locked()
     assert not mount.searches and sandbox.usage() == (0, 0)
     print("cancel drained")
+
+
+async def compare_case(sandbox, g, name, pattern, scope):
+    from app.python_runtime.code_source_mount import CodeSourceMount
+
+    pair = [CodeSourceMount(root=ROOT, capability={}, check=lambda _: dict(g)) for _ in range(2)]
+    for mount in pair:
+        mount.reader, mount.grant, mount.sandbox = (
+            CodeCheckoutReader(ROOT, g),
+            g,
+            sandbox,
+        )
+    samples = [[], []]
+    for i in range(31 if MODE in {"benchmark", "baseline"} else 1):
+        outputs = []
+        costs = {}
+        for on in (i % 2, 1 - i % 2):
+            os.environ["CODE_SOURCE_INDEX_ENABLED"] = str(on)
+            result, metrics = await grep(pair[on], pattern, scope)
+            outputs.append(result)
+            costs[on] = (metrics["files"], metrics["size"])
+            if name in {"call", "alternatives"}:
+                assert len(result[1]) == (1 if name == "call" else 3)
+                if on and MODE != "baseline":
+                    assert metrics.get("pattern_kind") == 2 and metrics.get("index_used") == 1
+            if name == "short" and on:
+                assert metrics.get("index_fallback") == 1
+            if name == "rare":
+                assert bool(result[1]) == (g["revision"] == 1)
+            if name in {"rare", "none"} and on:
+                assert metrics.get("index_used") == 1, metrics
+            if i:
+                samples[on].append(metrics)
+            else:
+                print(name, on, "cold", metrics)
+        assert outputs[0] == outputs[1], name
+        if name in {"call", "alternatives"} and MODE != "baseline":
+            assert all(a < b for a, b in zip(costs[1], costs[0], strict=True)), costs
+        if name == "short":
+            assert costs[1] == costs[0]
+    if samples[0]:
+        print(name, "warm", *[stats(rows) for rows in samples])
 
 
 async def runtime():
@@ -234,6 +277,9 @@ async def runtime():
         ("none", "notFoundHere", "src"),
         ("common", "common", "src"),
         ("small", "submitWeight", "src/actions.js"),
+        ("call", r"\bsubmitWeight\s*\(", "src"),
+        ("alternatives", r"\bsubmitWeight\b|\bWeight::accept\b", "src"),
+        ("short", "称重", "src"),
     ]
     with tempfile.TemporaryDirectory() as tmp:
         sandbox = JobSandboxManager(Path(tmp) / "jobs").create("index-probe")
@@ -244,34 +290,7 @@ async def runtime():
                 await cancel(mount)
                 return
             for name, pattern, scope in cases:
-                pair = [
-                    CodeSourceMount(root=ROOT, capability={}, check=lambda _: dict(g))
-                    for _ in range(2)
-                ]
-                for mount in pair:
-                    mount.reader, mount.grant, mount.sandbox = (
-                        CodeCheckoutReader(ROOT, g),
-                        g,
-                        sandbox,
-                    )
-                samples = [[], []]
-                for i in range(31 if MODE == "benchmark" else 1):
-                    outputs = []
-                    for on in (i % 2, 1 - i % 2):
-                        os.environ["CODE_SOURCE_INDEX_ENABLED"] = str(on)
-                        result, metrics = await grep(pair[on], pattern, scope)
-                        outputs.append(result)
-                        if name == "rare":
-                            assert bool(result[1]) == (g["revision"] == 1)
-                        if name in {"rare", "none"} and on:
-                            assert metrics.get("index_used") == 1, metrics
-                        if i:
-                            samples[on].append(metrics)
-                        else:
-                            print(name, on, "cold", metrics)
-                    assert outputs[0] == outputs[1], name
-                if samples[0]:
-                    print(name, "warm", *[stats(rows) for rows in samples])
+                await compare_case(sandbox, g, name, pattern, scope)
         finally:
             sandbox.cleanup()
 

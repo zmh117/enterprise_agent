@@ -69,6 +69,10 @@ def test_code_tool_audit_keeps_denial_and_pending_status_without_source_bodies(t
                     "duration_ms": 42,
                     "scan_bytes": -1,
                     "pattern": "DO_NOT_COPY",
+                    "pattern_kind": 2,
+                    "pattern_fallback": 1,
+                    "broad_hint": 1,
+                    "symbol_hint": 1,
                     "read_lines": 40,
                     "overlap_lines": 2,
                     "covered_locations": 0,
@@ -92,6 +96,10 @@ def test_code_tool_audit_keeps_denial_and_pending_status_without_source_bodies(t
     assert audit["tool_executions"][0]["error_code"] == "CODE_SOURCE_SENSITIVE"
     assert audit["tool_executions"][0]["source_metrics"] == {
         "duration_ms": 42,
+        "pattern_kind": 2,
+        "pattern_fallback": 1,
+        "broad_hint": 1,
+        "symbol_hint": 1,
         "read_lines": 40,
         "overlap_lines": 2,
         "covered_locations": 0,
@@ -426,3 +434,113 @@ def test_stream_usage_updates_single_model_call_without_partial_text(tmp_path):
     for usage in (audit.events[0]["payload"]["usage"], data["model_requests"][0]["usage"]):
         assert usage["output_tokens"] == 9 and usage["input_tokens"] == 11
     assert "DO_NOT_COPY" not in str(data)
+
+
+def test_directory_feedback_is_correlated_to_observed_not_charged_turns(tmp_path):
+    import asyncio
+    from app.modules.agent.domain.runtime import ToolCallBudget
+    from app.python_runtime.turn_budget import TurnBudget
+    from app.python_runtime.code_source_mount import CodeSourceMount
+    from backend.tests.support.code_search_fixture import make_reader
+    from backend.tests.test_code_source_search import source_hooks
+    from backend.tests.test_runtime_turn_budget import message
+
+    reader = make_reader(tmp_path / "source")
+    sandbox = JobSandboxManager(tmp_path / "sandbox").create("job")
+    mount = CodeSourceMount(
+        root=reader.root.parent, capability={}, check=lambda _: reader.grant.copy()
+    )
+    mount.reader, mount.grant = reader, reader.grant
+    sandbox.source_mount = mount
+    turns, budget = TurnBudget(10, 20, ("Glob", "Grep", "Read")), ToolCallBudget(20)
+    hooks = source_hooks(sandbox, budget, turns)
+
+    async def run():
+        turns.observe(message("t1", ("a", "Glob"), ("b", "Glob")))
+        bad = {"tool_name": "Glob", "tool_input": {"pattern": "DO_NOT_COPY"}}
+        for call in ("a", "b", "c"):
+            if call == "c":
+                turns.observe(message("t2", ("c", "Glob")))
+            response = await hooks["PreToolUse"](bad, call, None)
+            assert ("停止原样重试" in str(response)) == (call == "c")
+        turns.observe(message("t3", ("d", "Glob")))
+        good = {"tool_name": "Glob", "tool_input": {"path": "source/src", "pattern": "*.cpp"}}
+        await hooks["PreToolUse"](good, "d", None)
+        await hooks["PostToolUse"]({**good, "tool_response": {"filenames": []}}, "d", None)
+        turns.observe({"type": "result"})
+        assert turns.snapshot()["observed"] == 3 and turns.charged == 0 and budget.attempted == 4
+        stats = mount.navigation_metrics
+        assert stats["glob_directory_denials"] == 3
+        assert stats["glob_same_turn_denials"] == stats["glob_later_repeat"] == 1
+        assert stats["glob_later_corrected"] == 1
+        mount.navigation_guide(symbols=True)
+        assert stats["symbol_guides"] == 1 and mount.symbol_metrics["calls"] == 0
+        assert all(type(value) is int and value >= 0 for value in stats.values())
+        assert "DO_NOT_COPY" not in str(stats) and "source/src" not in str(stats)
+
+    try:
+        asyncio.run(run())
+    finally:
+        sandbox.cleanup()
+
+
+def test_repeated_read_metrics_derived_only_from_completed_reads(tmp_path):
+    context = replace(_context("test"), retrieved_context={"code_source": {"job_id": "job"}})
+    recorder = RunAuditRecorder(
+        context, system_prompt="test", raw_api_dir=tmp_path, permission_snapshot={}
+    )
+    recorder.observe_code_tool_events(
+        [
+            {
+                "tool_call_id": f"r{n}",
+                "tool_name": "Read",
+                "status": status,
+                "source_metrics": dict(
+                    read_lines=4,
+                    overlap_lines=overlap,
+                    full_overlap="DO_NOT_COPY",
+                    path="DO_NOT_COPY",
+                    evidence_id="DO_NOT_COPY",
+                ),
+            }
+            for n, (status, overlap) in enumerate(
+                [("SUCCEEDED", 4), ("SUCCEEDED", 1), ("FAILED", 4)]
+            )
+        ]
+    )
+    audit = recorder.finalize(status="SUCCEEDED")
+    assert [r["source_metrics"].get("full_overlap") for r in audit["tool_executions"]] == [
+        1,
+        0,
+        None,
+    ]
+    assert "DO_NOT_COPY" not in json.dumps(audit)
+
+
+def test_outcome_repair_audit_contains_only_host_counters(tmp_path):
+    from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
+    from app.python_runtime.code_answer_finalization import CodeAnswerFinalization
+    from backend.tests.test_code_answer_finalization import search_code
+    from backend.tests.test_knowledge_save_diagnostics import save_args
+
+    context = replace(_context("synthetic"), retrieved_context={"code_source": {"job_id": "job"}})
+    recorder = RunAuditRecorder(
+        context, system_prompt="test", raw_api_dir=tmp_path, permission_snapshot={}
+    )
+    state = CodeAnswerFinalization()
+    recorder.audit["usage"]["source_coverage"] = state.coverage_metrics
+    search = search_code(state)
+    args = {**search, "revision": 100, "required_outcomes": ["DO_NOT_COPY"]}
+    state.observe(
+        "knowledge_svn_update", args, dict(state="queued", analysis_id="analysis", svn_revision=100)
+    )
+    save = save_args()
+    with pytest.raises(CodeKnowledgeError, match="CODE_OUTCOME_COVERAGE_MISSING"):
+        state.check_coverage(save)
+    save["result"]["coverage"] = {"outcome_claims": {"DO_NOT_COPY": "rule"}}
+    state.check_coverage(save)
+    audit = recorder.finalize(status="SUCCEEDED")
+    assert audit["usage"]["source_coverage"] == dict(
+        required=1, missing=1, corrections=1, corrected=1, rejected=1
+    )
+    assert "DO_NOT_COPY" not in json.dumps(audit)

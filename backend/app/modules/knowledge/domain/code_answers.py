@@ -53,6 +53,29 @@ def normalized_question(value: Any) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFC", value)).strip()
 
 
+def _outcome_name(value: Any, error: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= 200
+        or any(unicodedata.category(c) in {"Cc", "Cs"} for c in value)
+    ):
+        raise CodeKnowledgeError(error)
+    name = " ".join(unicodedata.normalize("NFC", value).split())
+    if not 1 <= len(name) <= 200:
+        raise CodeKnowledgeError(error)
+    return name
+
+
+def required_outcomes(value: Any) -> list[str]:
+    error = "CODE_REQUIRED_OUTCOMES_INVALID"
+    if not isinstance(value, list) or len(value) > 100:
+        raise CodeKnowledgeError(error)
+    names = {_outcome_name(item, error) for item in value}
+    if len(names) != len(value):
+        raise CodeKnowledgeError(error)
+    return sorted(names)
+
+
 def outcome_claims(result: dict[str, Any]) -> dict[str, str | None]:
     """校验已声明的业务结果与结论的关联。空值表示该路径的生效点尚未核实。"""
     coverage = result["coverage"]
@@ -66,12 +89,15 @@ def outcome_claims(result: dict[str, Any]) -> dict[str, str | None]:
         for claim in result["claims"]
         if isinstance(claim, dict) and isinstance(claim.get("claim_id"), str)
     }
-    for name, ref in outcomes.items():
-        if not isinstance(name, str) or not name.strip() or len(name) > 200:
+    normalized: dict[str, str | None] = {}
+    for key, ref in outcomes.items():
+        name = _outcome_name(key, "CODE_OUTCOME_CLAIM_INVALID")
+        if name in normalized:
             raise CodeKnowledgeError("CODE_OUTCOME_CLAIM_INVALID")
         if ref is not None and (not isinstance(ref, str) or not ref or ref not in claim_ids):
             raise CodeKnowledgeError("CODE_OUTCOME_CLAIM_INVALID")
-    return outcomes
+        normalized[name] = ref
+    return normalized
 
 
 def bounded_json(value: Any, *, expected: type, limit: int = 64 * 1024) -> Any:

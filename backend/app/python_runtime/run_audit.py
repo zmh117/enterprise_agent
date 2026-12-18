@@ -131,6 +131,10 @@ class RunAuditRecorder:
                         "index_candidates",
                         "index_excluded",
                         "index_fallback",
+                        "pattern_kind",
+                        "pattern_fallback",
+                        "broad_hint",
+                        "symbol_hint",
                         "index_truncated",
                         "scanned_files",
                         "reused_files",
@@ -147,6 +151,9 @@ class RunAuditRecorder:
                     )
                     if type(metrics.get(key)) is int and metrics[key] >= 0
                 }
+                safe = item["source_metrics"]
+                if item["status"] == "SUCCEEDED" and safe.get("read_lines", 0) > 0:
+                    safe["full_overlap"] = int(safe["read_lines"] == safe.get("overlap_lines"))
             if event.get("error_code"):
                 item["error_code"] = str(event["error_code"])
 

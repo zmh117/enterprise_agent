@@ -14,6 +14,7 @@ initialize() {
 probe_node() {
     case "$1" in
         create|update|back|rebuild) user=10003:10010; image=ea-index-sync:verify; access=rw ;;
+        baseline) user=10002:10002; image=ea-index-runtime:coverage-base; access=ro ;;
         verify|benchmark|cancel) user=10002:10002; image=ea-index-runtime:verify; access=ro ;;
         *) exit 2 ;;
     esac
@@ -43,4 +44,7 @@ probe_node back
 probe_node verify
 probe_node rebuild
 initialize
+if [ "${SOURCE_INDEX_COMPARE_BASELINE:-0}" = "1" ]; then
+    probe_node baseline
+fi
 probe_node benchmark

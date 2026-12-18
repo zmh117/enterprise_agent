@@ -312,6 +312,12 @@ class ClaudeSdkClient:
         if isinstance(sandbox.source_mount, CodeSourceMount) and knowledge is not None:
             review = CriticalReview(turn_budget, tool_call_budget, knowledge.deadline)
             sandbox.source_mount.critical_review = review
+            run_audit_recorder.audit["usage"]["source_navigation"] = (
+                sandbox.source_mount.navigation_metrics
+            )
+            run_audit_recorder.audit["usage"]["source_coverage"] = (
+                sandbox.source_mount.answers.coverage_metrics
+            )
             run_audit_recorder.audit["usage"]["critical_review"] = review.metrics
             if source_lookup.SDK_NAME in runtime_context.effective_tool_names:
                 run_audit_recorder.audit["usage"]["source_symbols"] = (
@@ -1014,14 +1020,14 @@ def build_system_prompt(context: AgentExecutionContext) -> str:
                 "numeric SVN revision. Use knowledge_svn_update only when applicable evidence is missing. "
                 "候选适用时先用 knowledge_get_code_answer 读取完整同版本答案，核对覆盖范围和例外。历史消息和搜索片段仅作线索。"
                 "更新已提交时用 knowledge_get_source_operation 查询进度，取得 source_access.directory 后才可搜索，"
-                "显式指定授权路径，不省略 path 或使用点号。未能核验的部分要明确说明。"
+                "显式指定授权路径，不省略 path 或使用点号。Glob 的 path 用已核验的 source/ 下子目录，pattern 用相对模式。未能核验的部分要明确说明。"
                 "For source files, Read/Glob/Grep are restricted to the granted source paths. "
                 "调查时先列出会改变业务答案的关键条件和待核实分支。利用知识库已有线索直接定位已知文件和行号。"
                 "每轮集中查证一组相关条件。同范围多个符号用一次 Grep(pattern='入口名|条件名|错误码',output_mode='files_with_matches')，限定已知目录与类型。"
                 "定位中 # 为本次返回的文件序号，词为简单字面量按 | 分隔的序号。content 中 source/ 代表已授权根。"
                 "直接按 offset、limit 读相关窗口，相邻命中已合并。将独立 Read 或不同范围的 Grep 在一条响应中发起 2 到 4 个，"
                 "按 Read 调用标识匹配证据。无需在同一文件逐词重搜。有依赖时顺序查，偏斜、截断或遗漏时分别补查。"
-                "默认 Grep 返回 40 条，Read 读取 120 行。按需扩读完整条件、调用方和例外。已有证据 ID 仅证明该范围被核验，不能替代业务判断。"
+                "默认 Grep 返回 40 条，Read 读取 120 行。按需扩读完整条件、调用方和例外。已读行段有充分原文支持同一事实时沿用原引用。编号不能替代业务判断，原文不可见、存在冲突、主执行复核或关键补查时重新 Read。"
                 "每次取得证据后按原问题检查缺口。涉及最终效果时，核对交接两端处理的是同一业务对象，Read 核实真正的成功条件及失败路径。"
                 "如果证据充分就保存并回答，存在重要缺口或矛盾则继续查证。"
                 "不要为了减少调用而放弃必要核查，也不要沿着无关符号扩散。 "
@@ -1047,7 +1053,8 @@ def build_system_prompt(context: AgentExecutionContext) -> str:
                 "提交前必须标注会改变业务结论的未知项 critical=true。收到 CODE_CRITICAL_REVIEW_REQUIRED 时，"
                 "仅针对这些缺口补查一次并 Read 核验，按真实证据重新提交，仍未解决必须保留未知和 partial 或 conflicted。"
                 + (
-                    "有精确符号时可调用 lookup_source_symbol 定位定义和声明。"
+                    f"获得授权且已知精确名称、仍需定位定义时优先用 {source_lookup.SDK_NAME}，可按 scope、path 消歧。"
+                    "查文案和引用用 Grep，已知行段直接 Read，不为已充分的答案增加调用。"
                     "重载、宏、虚调用和跨端映射必须用 Grep 查实际引用并 Read 核验。不要用空结果排除实现或用定位结果充当证据。"
                     if source_lookup.SDK_NAME in declared_tools
                     else ""

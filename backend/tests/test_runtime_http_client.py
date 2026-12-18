@@ -79,6 +79,7 @@ class _PassiveResponse:
     ("reported", "ready_reported", "expected", "is_ready"),
     [
         (PROMPT_TEMPLATE_VERSION, PROMPT_TEMPLATE_VERSION, PROMPT_TEMPLATE_VERSION, True),
+        ("agent-system-prompt-v25", "agent-system-prompt-v25", PROMPT_TEMPLATE_VERSION, False),
         ("agent-system-prompt-v8", "agent-system-prompt-v8", PROMPT_TEMPLATE_VERSION, False),
         (None, None, PROMPT_TEMPLATE_VERSION, False),
         (PROMPT_TEMPLATE_VERSION, "agent-system-prompt-v8", PROMPT_TEMPLATE_VERSION, False),

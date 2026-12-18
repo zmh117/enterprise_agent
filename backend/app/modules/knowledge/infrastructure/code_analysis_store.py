@@ -13,7 +13,8 @@ from app.modules.knowledge.infrastructure.code_environment import require_enviro
 from app.modules.knowledge.domain.code_answers import CodeAnalysisContext, svn_revision, utc_time
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
 from app.modules.knowledge.domain.identity import stable_id
-from app.modules.knowledge.infrastructure.code_checkout_store import CodeCheckoutStore
+from app.modules.knowledge.infrastructure.code_checkout_store import CodeCheckoutStore, json_value
+from app.modules.knowledge.domain.normalization import canonical_json
 from app.modules.knowledge.infrastructure.storage import insert
 
 
@@ -100,7 +101,9 @@ class CodeAnalysisStore(CodeCheckoutStore):
         ):
             raise CodeKnowledgeError("CODE_ANALYSIS_MISMATCH")
 
-    def begin(self, context: CodeAnalysisContext, request_key: str) -> dict[str, Any]:
+    def begin(
+        self, context: CodeAnalysisContext, request_key: str, *, outcomes: tuple[str, ...] = ()
+    ) -> dict[str, Any]:
         svn_revision(context.revision)
         key = stable_id("analysis-request", context.job_id, request_key)
         with self.db.unit_of_work():
@@ -111,11 +114,13 @@ class CodeAnalysisStore(CodeCheckoutStore):
                 f"SELECT * FROM {self.t('code_analysis')} WHERE request_key=?", (key,)
             )
             if old:
-                if old["request_hash"] != context.fingerprint():
+                if old["request_hash"] != context.fingerprint() or json_value(
+                    old["report_json"]
+                ).get("required_outcomes") != list(outcomes):
                     raise CodeKnowledgeError("CODE_IDEMPOTENCY_CONFLICT")
                 return old
             self._admit(context, checkout)
-            return self._create(context, checkout, key)
+            return self._create(context, checkout, key, outcomes)
 
     def _admit(self, context: CodeAnalysisContext, checkout: dict[str, Any]) -> None:
         if checkout["source_id"] != context.source_id or checkout["state"] in {
@@ -138,7 +143,11 @@ class CodeAnalysisStore(CodeCheckoutStore):
             raise CodeKnowledgeError("WORKSPACE_BUSY")
 
     def _create(
-        self, context: CodeAnalysisContext, checkout: dict[str, Any], key: str
+        self,
+        context: CodeAnalysisContext,
+        checkout: dict[str, Any],
+        key: str,
+        outcomes: tuple[str, ...],
     ) -> dict[str, Any]:
         current = database_now(self.db)
         stamp = timestamp(current)
@@ -154,6 +163,7 @@ class CodeAnalysisStore(CodeCheckoutStore):
             request_key=key,
             request_hash=context.fingerprint(),
             state="preparing",
+            report_json=canonical_json({"required_outcomes": outcomes}),
             generation=generation,
             created_at=stamp,
             updated_at=stamp,

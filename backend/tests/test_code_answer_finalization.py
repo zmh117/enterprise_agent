@@ -53,7 +53,7 @@ def bind(state, analysis="analysis", *, question="Synthetic code question", base
     update = {
         k: search[k] for k in ("environment", "knowledge_base_id", "source_id", "checkout_id")
     }
-    update.update(search_id="search", revision=100)
+    update.update(search_id="search", revision=100, required_outcomes=[])
     state.prepare("knowledge_svn_update", update)
     state.observe(
         "knowledge_svn_update",
@@ -555,3 +555,125 @@ def test_sdk_budget_failure_during_save_reminder_preserves_answer_but_not_cancel
     else:
         assert client.run(request).final_answer == "保留的业务回答"
     assert not list((tmp_path / "runtime").glob("job-*"))
+
+
+def test_coverage_is_reusable_but_does_not_discharge_critical_review(workspace):
+    import time
+    from app.python_runtime.code_answer_finalization import CriticalReview
+    from app.python_runtime.code_investigation import CodeInvestigation
+    from backend.tests.test_code_answer_store import save
+
+    _, store, _, _ = workspace
+    ctx, analysis, result = prepared(workspace)
+    ref = result["claims"][0]["evidence_ids"][0]
+    progress = CodeInvestigation()
+    progress.read("Order.cpp", 10, 20, ref)
+    assert ref in progress.coverage("Order.cpp", 12, 15)
+    review = CriticalReview(
+        TurnBudget(10, 20, ("Read",)), ToolCallBudget(20), time.monotonic() + 60
+    )
+    args = {"analysis_id": analysis["id"], "result": deepcopy(result)}
+    review.observe(analysis["id"], ref)
+    args["result"].update(support_status="partial", unknowns=[{"critical": True}])
+    with pytest.raises(CodeKnowledgeError, match="CODE_CRITICAL_REVIEW_REQUIRED"):
+        review.check(args, can_review=True)
+    args["result"] = deepcopy(result)
+    with pytest.raises(CodeKnowledgeError, match="CODE_REVIEW_EVIDENCE_REQUIRED"):
+        review.check(args, can_review=True)
+    assert not review.proofs
+    args["result"].update(support_status="partial", unknowns=[{"critical": True}])
+    review.check(args, can_review=True)
+    assert review.metrics["status"] == "unresolved"
+    assert save(store, ctx, analysis, args["result"])["index_state"] == "not_applicable"
+
+
+def test_targets_bind_to_confirmed_analysis_not_search():
+    state = CodeAnswerFinalization()
+    args = bind(state)
+    assert "required_outcomes" not in state.searches["search"]
+    assert state.analyses["analysis"]["required_outcomes"] == []
+    changed = dict(args, required_outcomes=["撤回"])
+    for analysis in ("next", "analysis"):
+        value = dict(analysis_id=analysis, svn_revision=100, state="running")
+        if analysis == "next":
+            state.observe("knowledge_svn_update", changed, value)
+        else:
+            with pytest.raises(CodeKnowledgeError, match="CODE_ANALYSIS_MISMATCH"):
+                state.observe("knowledge_svn_update", changed, value)
+    assert state.analyses["next"]["required_outcomes"] == ["撤回"]
+    assert state.analyses["analysis"]["required_outcomes"] == []
+
+
+@pytest.mark.parametrize("mapping", [None, {"完成": "rule"}, {"完成": "rule", "改名": "rule"}])
+def test_missing_targets_rejected_before_drain_then_reuse_evidence(tmp_path, mapping):
+    async def run():
+        checks = []
+
+        def check(action):
+            checks.append(action["action"])
+            return {"state": "validating"}
+
+        mount = CodeSourceMount(root=tmp_path, capability={}, check=check)
+        bind(mount.answers)
+        mount.answers.analyses["analysis"]["required_outcomes"] = ["完成", "撤回"]
+        mount.grant = {"analysis_id": "analysis"}
+        remote = Remote()
+        client = bridge(remote, source_guard=mount)
+        args = save_args()
+        name = "knowledge_save_code_answer"
+        coverage = args["result"]["coverage"]
+        if mapping is not None:
+            coverage["outcome_claims"] = mapping
+        try:
+            await client.connect()
+            first = await client.call_tool(name, args)
+            assert first.structured_content["error_code"] == "CODE_OUTCOME_COVERAGE_MISSING"
+            assert first.structured_content["missing_count"] == (2 if mapping is None else 1)
+            assert "撤回" not in str(first)
+            second = await client.call_tool(name, args)
+            assert second.structured_content["error_code"] == "CODE_OUTCOME_COVERAGE_UNRESOLVED"
+            coverage["outcome_claims"] = {"完成": "rule", "撤回": "fake"}
+            assert (await client.call_tool(name, args)).structured_content[
+                "error_code"
+            ] == "CODE_OUTCOME_CLAIM_INVALID"
+            assert not mount.closing and not checks and not remote.calls
+            coverage["outcome_claims"]["撤回"] = "rule"
+            assert not (await client.call_tool(name, args)).is_error
+            assert checks == ["quiesce"] and len(remote.calls) == 1
+            assert mount.answers.coverage_metrics["corrections"] == 1
+            assert mount.answers.coverage_metrics["corrected"] == 1
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_review_keeps_confirmed_paths_and_later_unknowns_without_reset():
+    import time
+    from app.python_runtime.code_answer_finalization import CriticalReview
+
+    review = CriticalReview(
+        TurnBudget(12, 20, ("Read",)), ToolCallBudget(20), time.monotonic() + 90
+    )
+    args = save_args()
+    result = args["result"]
+    mapping = {"完成": "rule", "撤回": None}
+    result["coverage"]["outcome_claims"] = mapping
+    with pytest.raises(CodeKnowledgeError, match="CODE_CRITICAL_REVIEW_REQUIRED"):
+        review.check(args, can_review=True)
+    review.observe("different", "new")
+    review.observe(args["analysis_id"], "new")
+    result["claims"][0]["evidence_ids"] = ["new"]
+    mapping.pop("完成")
+    mapping["撤回"] = "rule"
+    with pytest.raises(CodeKnowledgeError, match="CODE_REVIEW_EVIDENCE_REQUIRED"):
+        review.check(args, can_review=True)
+    mapping.update({"完成": "rule", "失败": None})
+    with pytest.raises(CodeKnowledgeError, match="CODE_REVIEW_EVIDENCE_REQUIRED"):
+        review.check(args, can_review=True)
+    mapping.pop("失败")
+    with pytest.raises(CodeKnowledgeError, match="CODE_REVIEW_EVIDENCE_REQUIRED"):
+        review.check(args, can_review=True)
+    result["support_status"] = "partial"
+    review.check(args, can_review=False)
+    assert review.metrics["reads"] == 1 and review.metrics["status"] == "unresolved"

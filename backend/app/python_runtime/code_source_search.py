@@ -37,6 +37,10 @@ SKIPPABLE = frozenset(
 )
 
 
+# 只识别整支都能证明必含文字的模式。限定名中的点必须显式转义。
+_INDEX_BRANCH = re.compile(r"(?:\^|\\b)?(?P<name>\w+(?:(?:::|\\\.)\w+)*)(?:\\b|\$|(?:\\s\*)?\\\()?")
+
+
 class SourceSearchBatch:
     def __init__(
         self,
@@ -68,6 +72,46 @@ class SourceSearchBatch:
         if self.options.get("-i") or not re.fullmatch(r"[\w /:-]+(?:\|[\w /:-]+){0,7}", pattern):
             return ()
         return tuple(part.encode("utf-8") for part in pattern.split("|"))
+
+    def _index_terms(self) -> tuple[bytes, ...]:
+        """仅用于候选排除。行号、命中和字节级预筛仍由原模式决定。"""
+        metrics = self.navigation_metrics
+        if self.options.get("-i"):
+            metrics["pattern_fallback"] = 1
+            return ()
+        literals = self._literals()
+        if literals:
+            metrics["pattern_kind"] = 1
+            terms = literals
+        else:
+            branches = self.options["pattern"].split("|")
+            found = (
+                [_INDEX_BRANCH.fullmatch(part) for part in branches] if len(branches) <= 8 else []
+            )
+            if not found or not all(found):
+                metrics["pattern_fallback"] = 3
+                return ()
+            metrics["pattern_kind"] = 2
+            terms = tuple(m["name"].replace(r"\.", ".").encode() for m in found if m)
+        if any(len(term.decode()) < 3 for term in terms):
+            metrics["pattern_fallback"] = 2
+            return ()
+        return terms
+
+    def definition_name(self) -> str:
+        """只为单个明确的代码名称提供选路机会，不推断查询目的。"""
+        pattern = self.options["pattern"]
+        if self.options.get("-i") or self.navigation_metrics.get("single_file"):
+            return ""
+        match = _INDEX_BRANCH.fullmatch(pattern)
+        if not match:
+            return ""
+        name = match["name"]
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{2,127}", name):
+            return ""
+        if pattern.endswith(r"\(") or re.search(r"[a-z][A-Z]|[A-Za-z]_[A-Za-z]", name):
+            return name
+        return ""
 
     def _stage(self, candidates: list[tuple[str, bytes]]) -> list[str]:
         files = []
@@ -265,7 +309,7 @@ class SourceSearchBatch:
         pending: list[tuple[str, bytes]] = []
         pending_bytes = 0
         excluded = source_lookup.exclusions(
-            self.reader, path, self._literals(), self.check, deadline, self.navigation_metrics
+            self.reader, path, self._index_terms(), self.check, deadline, self.navigation_metrics
         )
         self.navigation_metrics["index_excluded"] = 0
         for candidate in self.reader.search_candidates(

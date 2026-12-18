@@ -18,7 +18,8 @@ ENVIRONMENT = {
 }
 ENVIRONMENT_FIELDS = {"environment": ENVIRONMENT, "environment_id": ID}
 CODE_ANSWER_PRESENTATION_INSTRUCTIONS = (
-    "若当前主执行提供符号定位，已知名称时先查定义，再用 Grep 查实际引用并 Read 核验原文。声明、重载、宏、虚调用、报错文案和前后端映射都要补查实际入口、配置、例外和动作顺序。定位结果不能作为证据，空结果或截断不能排除其他路径。"
+    "同版本答案已充分时直接复用。获得源码授权后，已知行段直接 Read，查业务文案或引用用 Grep。主执行有符号定位工具且已知精确名称、仍需找定义时优先使用，结合作用域和路径消歧。收到精确名称建议时按目的选路，查引用仍用 Grep，不为提示重复查询。声明、重载、宏、虚调用和前后端映射须核实实际入口、配置、例外和动作顺序。定位结果不能作为证据，空结果、覆盖不足或截断不能排除其他路径。用 Grep 查实际引用并 Read 核验原文。"
+    "已有原文足以支撑同一事实时沿用本次核验的引用。已读行段不能证明结论。原文不可见或有冲突时可重读，分支汇合和关键补查仍须主执行按要求实际复核，旧编号不能代替新证据。"
     "代码问答默认使用业务语言，按结论、触发条件、相关执行过程、操作影响和必要待确认项组织，注明环境、SVN 版本及适用业务端。"
     "涉及状态变化、业务执行或数据更新时，按实际路径说明谁触发、谁执行、同步或异步交接、中间状态、最终生效点和联动顺序。"
     "遇缓存、队列或异步任务，按同一业务对象追到后台进程的读取条件、实际写入与提交成功依据。"
@@ -41,6 +42,7 @@ CODE_ANSWER_PRESENTATION_INSTRUCTIONS = (
     "旧知识答案也须重述为业务解释。保存和复用时均保留相关数据依据，包括表字段、枚举值、关联关系、脱敏 SQL 及其用途和适用条件。"
     "把这些信息写入知识正文，结论关联实际证据，路径、行号等留在后台。"
     "回答、知识保存和复用都保留关键执行过程。旧答案仅称“系统更新状态”不足以证明交接和生效机制。"
+    "申请源码时逐项声明 required_outcomes，纯静态事实传 []。保存、作答和复用前按用户问题复核不同入口、撤回或失败后的实际状态，保留调查新增的关键分支。沿用必查结果原名，不得删项或将关键缺口降为非关键。旧答案证据充分可直接复用，缺项只确认有依据的部分。"
     "需解释最终效果时，按路径填写 result.coverage.outcome_claims，键为结果名称，值为证明实际生效的 claim_id。"
     "未核实填 null，在 unknowns 标记 critical=true，保留 partial 或 conflicted。无关问题省略该映射。"
     "复用前核对同环境同版本完整答案的条件、覆盖与未知项，只有后端逻辑不能扩写成界面指南。缺少本题必要映射或其他证据时在原 Job 补查或明确缺口，充分覆盖时无需重复分析。"
@@ -195,6 +197,10 @@ UPDATE_INPUT = obj(
         "revision": REVISION,
         "search_id": ID,
         "reason": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "required_outcomes": {
+            **array({"type": "string", "minLength": 1, "maxLength": 200}, 100),
+            "description": "逐项列出本题须核验的业务结果短名称，保存时原名对应 outcome_claims。仅查静态事实传 []。不复制原始问题、源码或现场数据。",
+        },
         "request_key": ID,
     }
 )
@@ -430,7 +436,7 @@ CODE_TOOL_SCHEMAS = {
     "knowledge_svn_update": (
         UPDATE_INPUT,
         OPERATION_OUTPUT,
-        "在原 Job 中取得指定 SVN 版本的受管检出目录读取占用；需要更新时独占修改后转为共享读。",
+        "在原 Job 逐项声明 required_outcomes 后取得指定 SVN 版本的受管检出目录读取占用。需要更新时独占修改后转为共享读。",
     ),
     "knowledge_svn_info": (
         INFO_INPUT,
@@ -460,7 +466,7 @@ CODE_TOOL_SCHEMAS = {
     "knowledge_save_code_answer": (
         SAVE_INPUT,
         SAVE_OUTPUT,
-        "核验本 Job 实际代码证据后保存业务答案及 SVN 版本，只释放自己的读取占用。标题、正文和结论使用业务语言，answer 保留执行过程、已核验的相关表字段、枚举值、关联关系和脱敏 SQL。"
+        "逐项对照 required_outcomes 和新增关键结果，核验本 Job 实际代码证据后保存业务答案及 SVN 版本，只释放自己的读取占用。标题、正文和结论使用业务语言，answer 保留执行过程、已核验的相关表字段、枚举值、关联关系和脱敏 SQL。"
         '例如 coverage.outcome_claims 为 {"正常结束":"finish","终止":null} 时，finish 须引用完成证据，终止仍待查，不能报 supported。',
     ),
 }

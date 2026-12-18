@@ -33,12 +33,12 @@ def workspace(tmp_path):
         runtime.database.close()
 
 
-def prepared(workspace, key="one", revision=100, environment_id="code-env-a"):
+def prepared(workspace, key="one", revision=100, environment_id="code-env-a", *, targets=()):
     runtime, store, source, checkout = workspace
     ctx = analysis_context(
         runtime, source, checkout, key=key, revision=revision, environment_id=environment_id
     )
-    analysis = confirm(store, ctx, store.begin(ctx, key))
+    analysis = confirm(store, ctx, store.begin(ctx, key, outcomes=targets))
     evidence_id = "evidence-" + key
     insert(
         store.db,
@@ -160,11 +160,12 @@ def test_archiving_keeps_answer_revision_evidence_and_index_intent(workspace):
     assert {name: store.db.execute(f"SELECT * FROM {store.t(name)}") for name in tables} == before
 
 
-def test_partial_does_not_create_shared_document(workspace):
+@pytest.mark.parametrize("status", ["partial", "conflicted"])
+def test_uncertain_result_does_not_create_shared_document(workspace, status):
     _, store, _, _ = workspace
     ctx, analysis, result = prepared(workspace)
     result.update(
-        support_status="partial", unknowns=[{"critical": True, "reason": "external dependency"}]
+        support_status=status, unknowns=[{"critical": True, "reason": "external dependency"}]
     )
     saved = save(store, ctx, analysis, result)
     assert saved["revision_id"] is None and saved["index_state"] == "not_applicable"
@@ -426,3 +427,52 @@ def test_legacy_environmentless_answer_is_never_reused(workspace):
         assert reader.select_version(**args, revision=100, mode="exact")["document_ids"] == []
         with pytest.raises(CodeKnowledgeError, match="CODE_ANSWER_UNAVAILABLE"):
             reader.get(**args, document_id=saved["document_id"], revision_id=saved["revision_id"])
+
+
+def test_admission_scope_is_server_owned_and_rechecked_before_writing(workspace):
+    from app.modules.knowledge.infrastructure.code_checkout_store import json_value
+    from app.modules.knowledge.infrastructure.code_save_outcome import record_save_outcomes
+
+    _, store, _, _ = workspace
+    targets = ("完成", "撤回")
+    ctx, analysis, result = prepared(workspace, targets=targets)
+    coverage = result["coverage"]
+    coverage.update(required_outcomes=[], not_covered=["撤回"])
+    result["unknowns"] = [{"critical": False, "item": "撤回"}]
+    for mapping in (None, {"完成": "release"}, {"完成": "release", "取消": "release"}):
+        if mapping:
+            coverage["outcome_claims"] = mapping
+        with pytest.raises(CodeKnowledgeError, match="CODE_OUTCOME_COVERAGE_MISSING"):
+            save(store, ctx, analysis, result)
+    coverage["outcome_claims"] = {"完成": "release", " 完成 ": "release"}
+    with pytest.raises(CodeKnowledgeError, match="CODE_OUTCOME_CLAIM_INVALID"):
+        save(store, ctx, analysis, result)
+    assert not store.db.execute(f"SELECT * FROM {store.t('code_index_task')}")
+    result.update(
+        unknowns=[], coverage={"outcome_claims": {" 完成 ": "release", "撤回": "release"}}
+    )
+    ref = result["claims"][0]["evidence_ids"][0]
+    store.db.execute(f"UPDATE {store.t('code_evidence')} SET svn_revision=99 WHERE id=?", (ref,))
+    with pytest.raises(CodeKnowledgeError, match="CODE_EVIDENCE_SCOPE_MISMATCH"):
+        save(store, ctx, analysis, result)
+    store.db.execute(f"UPDATE {store.t('code_evidence')} SET svn_revision=100 WHERE id=?", (ref,))
+    saved = save(store, ctx, analysis, result)
+    record_save_outcomes(store.db, ctx.job_id, ctx.invocation_id)
+    assert save(store, ctx, analysis, result) == saved
+    assert store.begin(ctx, "one", outcomes=targets)["id"] == analysis["id"]
+    report = json_value(store.row("code_analysis", analysis["id"])["report_json"])
+    assert report["required_outcomes"] == list(targets) and "knowledge_save" in report
+    assert len(store.db.execute(f"SELECT * FROM {store.t('code_index_task')}")) == 1
+
+
+@pytest.mark.parametrize("status", ["partial", "conflicted"])
+def test_omissions_preserved_without_formal_revision(workspace, status):
+    from app.modules.knowledge.infrastructure.code_checkout_store import json_value
+
+    _, store, _, _ = workspace
+    ctx, analysis, result = prepared(workspace, targets=("撤回",))
+    result.update(support_status=status, unknowns=[{"critical": True}])
+    assert save(store, ctx, analysis, result)["revision_id"] is None
+    report = json_value(store.row("code_analysis", analysis["id"])["report_json"])
+    assert report["omitted_outcomes"] == ["撤回"]
+    assert not store.db.execute(f"SELECT * FROM {store.t('code_index_task')}")

@@ -60,6 +60,7 @@ def bridge(tmp_path):
             search_id=ctx.exact_search_id,
             request_key="start",
             reason="缺少证据",
+            required_outcomes=[],
         )
         yield handler, ctx, access, pin, config, args
     finally:
@@ -460,3 +461,45 @@ def test_checkout_wait_is_bounded_and_rechecks_original_job(bridge, monkeypatch,
         result = poll()
         assert result["state"] in {"queued", "running"} and "source_access" not in result
         assert elapsed == (0.0 if outcome == "short" else 5.0)
+
+
+def test_required_outcomes_contract_and_rejection_before_operation(bridge):
+    handler, _, access, pin, config, args = bridge
+    schema = Draft202012Validator(CODE_TOOL_SCHEMAS["knowledge_svn_update"][0])
+    request = dict(args, environment="demo")
+    for names in ([], ["正常", "撤回"], ["a" * 200], [str(i) for i in range(100)]):
+        assert schema.is_valid(dict(request, required_outcomes=names))
+    request.pop("required_outcomes")
+    assert not schema.is_valid(request)
+    for bad in (
+        None,
+        {},
+        "错误",
+        [False],
+        [""],
+        ["  "],
+        ["a\tb"],
+        ["café", "cafe\u0301"],
+        ["a b", " a  b"],
+        ["x" * 201],
+        [str(i) for i in range(101)],
+    ):
+        with pytest.raises(CodeKnowledgeError, match="^CODE_REQUIRED_OUTCOMES_INVALID$"):
+            handler._begin(access, pin, config, dict(args, required_outcomes=bad), "code-env-a")
+    with pytest.raises(CodeKnowledgeError, match="^CODE_REQUIRED_OUTCOMES_INVALID$"):
+        handler._begin(access, pin, config, request, "code-env-a")
+    assert not handler.db.execute(f"SELECT id FROM {handler.operations.t('code_svn_operation')}")
+
+
+def test_update_replay_checks_canonical_targets(bridge):
+    handler, _, access, pin, config, args = bridge
+
+    def start(names):
+        return handler._begin(
+            access, pin, config, dict(args, required_outcomes=names), "code-env-a"
+        )
+
+    first = start(["正常 完成", "撤回"])
+    assert start(["撤回", " 正常  完成 "]) == first
+    with pytest.raises(CodeKnowledgeError, match="CODE_IDEMPOTENCY_CONFLICT"):
+        start(["正常 完成"])

@@ -18,7 +18,7 @@ from app.python_runtime.branch_contract import DEPENDENCIES
 NAME = "lookup_source_symbol"
 SDK_NAME = f"mcp__knowledge_mcp__{NAME}"
 DESCRIPTION = (
-    "只读查精确符号名，scope 可限定类或命名空间，path 可限定授权相对路径。"
+    "已知精确名称、仍需定位定义时优先使用。已知行段直接 Read，查调用方仍用 Grep。只读查 name，scope 可限定类或命名空间，path 可限定授权相对路径。"
     "返回声明或定义候选和覆盖提示。重名、宏和虚调用须 Grep 查引用再 Read 原文，"
     "空结果不能证明不存在，定位不能当证据。"
 )
@@ -90,6 +90,7 @@ def exclusions(
         return {}
     where, args = _scope(reader, path)
     if path and (reader.root / path).is_file():
+        metrics["single_file"] = 1
         metrics["index_fallback"] = 3
         return {}
     expr = _match(terms)
@@ -225,7 +226,7 @@ def lookup(
             status="partial" if incomplete or truncated else "indexed",
             matches=found,
             truncated=truncated,
-            hint="仅供定位。未命中不代表不存在。用 Grep 查引用并 Read 核验。",
+            hint="仅供定位。未命中、覆盖不全或截断不能排除其他实现。用 Grep 查实际引用，按需收窄 scope 或 path，Read 核验原文。",
         )
     except CodeKnowledgeError:
         raise
@@ -234,5 +235,5 @@ def lookup(
             status="unavailable",
             matches=[],
             truncated=False,
-            hint="符号索引不可用，请用 Grep、Glob 和 Read 核验。",
+            hint="符号索引不可用，改用 Grep 查引用或在已知授权子目录 Glob，再 Read 核验。不要原样重试。",
         )

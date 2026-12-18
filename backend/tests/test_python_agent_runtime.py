@@ -1299,7 +1299,7 @@ def test_detail_completeness_rules_are_platform_wide_not_skill_dependent(
         "\n\nReport structure:", 1
     )[0]
 
-    assert context.prompt_template_version == PROMPT_TEMPLATE_VERSION == "agent-system-prompt-v25"
+    assert context.prompt_template_version == PROMPT_TEMPLATE_VERSION == "agent-system-prompt-v27"
     assert "every matching record" in detail_rules
     assert "requested identifier and full title" in detail_rules
     assert "summary, examples, or the first N records" in detail_rules
@@ -1355,6 +1355,30 @@ def test_dingtalk_presentation_requires_trusted_route_marker(presentation: str |
         assert "linked by record identifier" in prompt
         assert "unless the user explicitly requests another format" in prompt
         assert "Do not cram a whole record into one long line" in prompt
+
+
+def test_symbol_guidance_follows_actual_sdk_names() -> None:
+    from app.python_runtime import source_lookup
+
+    context = AgentExecutionContext(
+        system_role="业务助手",
+        safety_rules=[],
+        user_question="合成问题",
+        project_code="test",
+        allowed_tools=[],
+        tool_restrictions=[],
+        skills={},
+        conversation_summary="",
+        retrieved_context={"code_source": {"contract": "code-source-capability/v3"}},
+        effective_tool_names=("Read", "Grep", "Glob"),
+    )
+    assert source_lookup.NAME not in build_system_prompt(context)
+    tools = (*context.effective_tool_names, source_lookup.SDK_NAME)
+    prompt = build_system_prompt(replace(context, effective_tool_names=tools))
+    assert f"仍需定位定义时优先用 {source_lookup.SDK_NAME}" in prompt
+    assert "查文案和引用用 Grep，已知行段直接 Read" in prompt
+    assert "不为已充分的答案增加调用" in prompt
+    assert "Grep 查实际引用并 Read 核验" in prompt
 
 
 def test_workspace_read_guidance_is_independent_of_source_grant() -> None:

@@ -67,6 +67,7 @@ from app.python_runtime.knowledge_mcp_bridge import KnowledgeMcpBridge
 from app.shared.query_result_contract import QUERY_RESULT_TOOLS
 from app.shared.ones_tool_contracts import ONES_COLLECTED_LIST_FIELDS
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
+from app.python_runtime import source_lookup
 from app.python_runtime.code_source_mount import CodeSourceMount
 from app.python_runtime.code_tool_errors import code_tool_failure
 from app.python_runtime.turn_budget import TurnBudget
@@ -220,6 +221,12 @@ def _code_source_hook_options(
         stopped = await _check_tool_budgets(budget, turn_budget, event, tool_use_id)
         if stopped is not None:
             return stopped
+        call_id = str(tool_use_id or event.get("tool_use_id") or "")
+        turn = (
+            turn_budget.tool_turn(call_id)
+            if turn_budget is not None and name in ("Glob", "Grep")
+            else 0
+        )
         try:
             if not isinstance(args, dict):
                 raise CodeKnowledgeError("CODE_SOURCE_INPUT_INVALID")
@@ -227,6 +234,7 @@ def _code_source_hook_options(
                 raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
             hint, duplicate = await mount.investigation_hint(str(name), args)
             if duplicate:
+                mount.navigation_metrics["resume_hints"] += 1
                 return {
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
@@ -237,12 +245,12 @@ def _code_source_hook_options(
             if name in exact:
                 updated = args  # Frozen MCP bridge independently validates schema and principal.
             elif name in ALLOWED_FILE_TOOLS and name in context.effective_tool_names:
-                call_id = str(tool_use_id or event.get("tool_use_id") or "")
                 updated = await _source_file_input(
-                    sandbox, mount, sandbox_calls, str(name), args, call_id
+                    sandbox, mount, sandbox_calls, str(name), args, call_id, turn
                 )
             else:
                 raise CodeKnowledgeError("CODE_SOURCE_TOOL_DENIED")
+            mount.navigation_metrics["resume_hints"] += int(bool(hint))
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
@@ -252,7 +260,7 @@ def _code_source_hook_options(
                 }
             }
         except Exception as exc:
-            return _source_tool_denial(mount, tool_use_id or event.get("tool_use_id", ""), exc)
+            return _source_tool_denial(mount, call_id, exc, name, turn)
 
     async def after(
         event: dict[str, Any], tool_use_id: str | None, _context: Any
@@ -315,13 +323,19 @@ async def _source_file_input(
     name: str,
     args: dict[str, Any],
     call_id: str,
+    turn: int,
 ) -> dict[str, Any]:
     if not call_id:
         raise CodeKnowledgeError("CODE_SOURCE_CALL_ID_REQUIRED")
     field = "path" if name in {"Glob", "Grep"} else "file_path"
     args = sandbox.normalize_source_alias(name, args)
     if mount.owns_path(args.get(field)):
-        return await mount.before_native(name, args, call_id)
+        updated = await mount.before_native(name, args, call_id)
+        if name == "Glob":
+            mount.pending[call_id]["glob_turn"] = turn
+        elif name == "Grep":
+            mount.pending[call_id]["grep_turn"] = turn
+        return updated
     # 混合任务尚未开始源码调查时，让沙盒拒绝空路径并给出文件指引。
     # 显式源码路径已由上方的挂载守卫处理。
     if (
@@ -366,9 +380,21 @@ async def _source_post_tool(
     if call_id in sandbox_calls:
         sandbox_calls.discard(call_id)
         return {}
-    if event.get("tool_name") not in {"Read", "Glob", "Grep"}:
-        return {}
     try:
+        tool = event.get("tool_name")
+        if tool in {
+            source_lookup.SDK_NAME,
+            "mcp__knowledge_mcp__knowledge_svn_update",
+            "mcp__knowledge_mcp__knowledge_get_source_operation",
+        }:
+            args = event.get("tool_input")
+            return (
+                await mount.mcp_context(tool.rsplit("__", 1)[1], args)
+                if isinstance(args, dict)
+                else {}
+            )
+        if event.get("tool_name") not in {"Read", "Glob", "Grep"}:
+            return {}
         return await mount.after_native(
             tool_use_id or event.get("tool_use_id", ""), event.get("tool_response")
         )
@@ -381,7 +407,9 @@ async def _source_post_tool(
         }
 
 
-def _source_tool_denial(mount: CodeSourceMount, call_id: str, exc: Exception) -> dict[str, Any]:
+def _source_tool_denial(
+    mount: CodeSourceMount, call_id: str, exc: Exception, name: object, turn: int
+) -> dict[str, Any]:
     code = (
         exc.code
         if isinstance(exc, (CodeKnowledgeError, JobSandboxError))
@@ -389,11 +417,35 @@ def _source_tool_denial(mount: CodeSourceMount, call_id: str, exc: Exception) ->
     )
     failure = code_tool_failure(code, getattr(exc, "location", ""))
     mount.record_denial(call_id, failure["code"], getattr(exc, "location", ""))
+    message = failure["safe_message"]
+    if name == "Glob" and code in {
+        "CODE_SOURCE_DIRECTORY_REQUIRED",
+        "CODE_SOURCE_GLOB_DIRECTORY_REQUIRED",
+    }:
+        stats = mount.navigation_metrics
+        stats["glob_directory_denials"] += 1
+        previous = mount.progress.last_glob_turn
+        if turn and turn == previous:
+            stats["glob_same_turn_denials"] += 1
+        elif mount.progress.last_glob_error == code:
+            message += " 请停止原样重试。"
+            if 0 < previous < turn:
+                stats["glob_later_repeat"] += 1
+        mount.progress.last_glob_error = code
+        mount.progress.last_glob_turn = turn
+        if mount.grant and mount.evidence and not mount.closing:
+            mount.resume_pending = True
+        message += (
+            " 将 path 从源码根收窄到已核验的授权子目录。"
+            if code == "CODE_SOURCE_GLOB_DIRECTORY_REQUIRED"
+            else " 源码 Glob 请填写 path，指定 source/ 下已核验的授权子目录。"
+        )
+        message += "pattern 只填相对模式。先核对已有证据，目录不明时在授权内 Grep 查明确文本或 Read 已知文件。"
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": f"{failure['code']}: {failure['safe_message']}",
+            "permissionDecisionReason": f"{failure['code']}: {message}",
         }
     }
 

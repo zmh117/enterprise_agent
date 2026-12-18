@@ -229,7 +229,8 @@ def test_derived_mismatch_scans(indexed, issue):
 
 
 @pytest.mark.parametrize("issue", ["working", "base", "metadata", "link"])
-def test_negative_hit_still_checks_source(indexed, issue):
+@pytest.mark.parametrize("pattern", ["newState", r"\bnewState\b"])
+def test_negative_hit_still_checks_source(indexed, issue, pattern):
     import os
     import sqlite3
     from hashlib import sha1
@@ -251,7 +252,7 @@ def test_negative_hit_still_checks_source(indexed, issue):
         p.write_bytes(p.read_bytes().replace(b"checkXYZ", b"newState"))
         os.utime(p, ns=(old.st_atime_ns, old.st_mtime_ns))
     with pytest.raises(CodeKnowledgeError):
-        search(indexed, "newState")
+        search(indexed, pattern)
 
 
 def test_lookup_rechecks_scope_and_never_proves(indexed):
@@ -347,6 +348,8 @@ def test_coverage_of_sparse_text_and_oversized(project, monkeypatch):
     monkeypatch.setenv("CODE_SOURCE_INDEX_ENABLED", "true")
     actual, batch = search(project, "strictMode")
     assert actual == {"Weight.cpp": [2]} and batch.skipped == 2
+    actual, batch = search(project, r"\bstrictMode\b")
+    assert actual == {"Weight.cpp": [2]} and batch.skipped == 2
 
 
 def test_same_content_rename_properties_and_format_reindex(indexed, monkeypatch):
@@ -410,7 +413,21 @@ def test_symbol_quota_is_per_authorized_scope(indexed):
         ]
         == "declaration"
     )
-    assert not lookup(reader, {"name": "absent"}, lambda: False)["matches"]
+    missing = lookup(reader, {"name": "absent"}, lambda: False)
+    assert not missing["matches"]
+    for response in (result, missing):
+        assert "Grep 查实际引用" in response["hint"] and "Read" in response["hint"]
+        assert "evidence" not in str(response)
+
+
+def test_missing_index_recommends_scoped_fallback(project, monkeypatch):
+    from app.python_runtime.source_lookup import lookup
+
+    monkeypatch.setenv("CODE_SOURCE_INDEX_ENABLED", "true")
+    result = lookup(project[0], {"name": "accept"}, lambda: None)
+    assert result["status"] == "unavailable" and not result["matches"]
+    assert "Grep" in result["hint"] and "Read" in result["hint"]
+    assert "evidence" not in str(result)
 
 
 def test_expired_query_budget_and_publish_budget(indexed, monkeypatch):
@@ -468,6 +485,8 @@ def test_cancellation_keeps_save_waiting_and_grant_revocation_closes(indexed, mo
     from threading import Event
     from app.python_runtime import source_lookup
     from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
+    from backend.tests.test_code_answer_finalization import bind
+    from backend.tests.test_knowledge_save_diagnostics import save_args
 
     reader, _, mount = indexed
     started = Event()
@@ -480,17 +499,14 @@ def test_cancellation_keeps_save_waiting_and_grant_revocation_closes(indexed, mo
         return original(*args)
 
     monkeypatch.setattr(source_lookup, "lookup", blocked)
-    monkeypatch.setattr(type(mount.answers), "prepare", lambda *_: None)
+    arguments = dict(save_args(), analysis_id=reader.grant["analysis_id"])
+    bind(mount.answers, arguments["analysis_id"])
 
     async def run():
         task = asyncio.create_task(mount.lookup_symbol({"name": "accept"}, lambda: False))
         assert await asyncio.to_thread(started.wait, 2)
         task.cancel()
-        save = asyncio.create_task(
-            mount.before_mcp(
-                "knowledge_save_code_answer", {"analysis_id": reader.grant["analysis_id"]}
-            )
-        )
+        save = asyncio.create_task(mount.before_mcp("knowledge_save_code_answer", arguments))
         await asyncio.sleep(0.03)
         assert mount.pending and not save.done() and not task.done()
         release.set()
@@ -632,5 +648,533 @@ def test_scripted_source_investigation_requires_read_for_all_entries(
         assert "submitWeight" in observed["view.vue"] and "api.accept" in observed["actions.js"]
         assert {p["relative_path"] for p in proofs} == {"src/" + name for name in refs}
         assert all("text" not in proof and proof["read_content_hash"] for proof in proofs)
+
+    asyncio.run(run())
+
+
+def test_symbol_post_hook_links_only_prior_verified_read(indexed):
+    import asyncio
+    from app.modules.agent.domain.runtime import ToolCallBudget
+    from app.python_runtime import source_lookup
+    from backend.tests.test_code_source_search import source_hooks
+
+    reader, sandbox, mount = indexed
+    hooks = source_hooks(sandbox, ToolCallBudget(8), extra_tools=(source_lookup.SDK_NAME,))
+    mount.check = lambda v: (
+        dict(evidence_id="verified-weight", svn_revision=7)
+        if v["action"] == "evidence"
+        else reader.grant.copy()
+    )
+
+    async def run():
+        event = {
+            "tool_name": "Read",
+            "tool_input": {"file_path": "source/src/Weight.cpp", "limit": 1},
+        }
+        pre = await hooks["PreToolUse"](event, "read", None)
+        path = pre["hookSpecificOutput"]["updatedInput"]["file_path"]
+        read = {
+            "type": "text",
+            "file": dict(filePath=path, content="", numLines=1, startLine=1, totalLines=4),
+        }
+        output = await hooks["PostToolUse"]({**event, "tool_response": read}, "read", None)
+        assert "source/src/Weight.cpp" in output["hookSpecificOutput"]["additionalContext"]
+
+        args = {"name": "accept", "scope": "Weight"}
+        symbol = {"tool_name": source_lookup.SDK_NAME, "tool_input": args}
+        assert await hooks["PostToolUse"](symbol, "forged", None) == {}
+        pre = await hooks["PreToolUse"](symbol, "symbol", None)
+        result = await mount.lookup_symbol(pre["hookSpecificOutput"]["updatedInput"], lambda: None)
+        assert "verified-weight" not in str(result) and "evidence" not in str(result)
+        context = await hooks["PostToolUse"](symbol, "symbol", None)
+        hint = context["hookSpecificOutput"]["additionalContext"]
+        assert "候选 #1 已读 verified-weight L1-1" in hint and "只定位起始行" in hint
+        assert "候选 #2" not in hint and str(reader.root) not in hint
+        assert await hooks["PostToolUse"](symbol, "again", None) == {}
+
+        await mount.lookup_symbol(args, lambda: None)
+        mount.check = lambda _: dict(reader.grant, generation=99)
+        blocked = await hooks["PostToolUse"](symbol, "revoked", None)
+        assert blocked["decision"] == "block" and "verified-weight" not in str(blocked)
+        assert not mount.pending and mount.closing
+
+    asyncio.run(run())
+
+
+def _navigation_case(indexed, monkeypatch, mode):
+    import time
+    from app.modules.agent.domain.runtime import ToolCallBudget
+    from app.modules.knowledge.infrastructure.code_answer_store import CodeAnswerStore
+    from app.python_runtime.code_answer_finalization import CriticalReview
+    from app.python_runtime.turn_budget import TurnBudget
+    from backend.tests.test_knowledge_save_diagnostics import save_args
+
+    reader, _, mount = indexed
+    monkeypatch.setenv("CODE_SOURCE_INDEX_ENABLED", "false" if mode == "disabled" else "true")
+    grant = dict(reader.grant, capability_hash="f" * 64)
+    if mode == "unavailable":
+        grant.pop("source_index_sha256")
+    mount.capability = dict(
+        contract="code-source-capability/v3", capability_hash=grant["capability_hash"]
+    )
+    mount.reader = mount.grant = None
+    budget = ToolCallBudget(20)
+    mount.critical_review = CriticalReview(
+        TurnBudget(15, 20, ("Read",)), budget, time.monotonic() + 90
+    )
+    proofs, saved = [], []
+    save = save_args()
+    save["analysis_id"] = grant["analysis_id"]
+    scope = dict(knowledge_base_id=save["knowledge_base_id"], environment=save["environment"])
+    poll_name = "knowledge_get_source_operation"
+    save_name = "knowledge_save_code_answer"
+
+    def check(request):
+        if request["action"] == "grant":
+            return grant.copy()
+        if request["action"] == "quiesce":
+            return {"state": "validating"}
+        assert request["action"] == "evidence" and "text" not in request["evidence"]
+        proofs.append(request["evidence"])
+        return {"evidence_id": f"proof-{len(proofs)}", "svn_revision": 7}
+
+    async def rpc(method, params, **kwargs):
+        if params["name"] == "knowledge_search":
+            value = dict(
+                **scope,
+                source_kind="code",
+                requested_revision=7,
+                search_id="initial",
+                checkout_id=grant["checkout_id"],
+                source_id=grant["source_id"],
+            )
+        elif params["name"] == "knowledge_svn_update":
+            value = dict(state="queued", analysis_id=grant["analysis_id"], svn_revision=7)
+        elif params["name"] == poll_name:
+            value = dict(state="succeeded", source_access=grant)
+        else:
+            assert params["name"] == save_name
+            result = params["arguments"]["result"]
+            CodeAnswerStore._result(result)
+            saved.append(result)
+            value = dict(
+                saved=True,
+                analysis_id=grant["analysis_id"],
+                index_state="pending"
+                if result["support_status"] == "supported"
+                else "not_applicable",
+            )
+        return {"content": [], "structuredContent": value}
+
+    mount.check = check
+    return budget, proofs, saved, save, scope, rpc
+
+
+async def _admit_outcomes(tool, scope, question, target):
+    found = await tool("knowledge_search", "search", dict(**scope, query=question, svn_revision=7))
+    assert not found.is_error
+    source = found.structured_content
+    result = await tool(
+        "knowledge_svn_update",
+        "admit",
+        dict(
+            **scope,
+            search_id=source["search_id"],
+            source_id=source["source_id"],
+            checkout_id=source["checkout_id"],
+            revision=7,
+            required_outcomes=[target],
+            request_key="admission",
+            reason="合成结果核验",
+        ),
+    )
+    assert not result.is_error and result.structured_content["state"] == "queued"
+
+
+async def _navigate_symbols(tool, client, mode, scope, proofs):
+    import json
+    from app.python_runtime import source_lookup
+
+    admission = await tool(
+        "knowledge_get_source_operation", "poll", dict(**scope, operation_id="op")
+    )
+    assert not admission.is_error and "source/src" in admission.content[1].text
+    assert client.symbol_enabled == (mode != "disabled")
+    if client.symbol_enabled:
+        args = {"name": "accept", "scope": "Weight"}
+        if mode == "indexed":
+            args["path"] = "src/Weight.cpp"
+        located = await tool(source_lookup.NAME, "lookup", args)
+        payload = json.loads(located.content[0].text)
+        assert payload["status"] == mode and "evidence" not in str(payload)
+        assert all(h["scope"] == "Weight" for h in payload["matches"])
+    assert not proofs
+
+
+async def _recover_and_search(pre, hooks, reader, mount, mode, proofs):
+    denied = await pre("Glob", "bad", {"pattern": "*.cpp"})
+    assert "CODE_SOURCE_DIRECTORY_REQUIRED" in str(denied)
+    corrected = await pre("Glob", "good", {"pattern": "*.cpp", "path": "source/src"})
+    assert "proof-1" in corrected["additionalContext"]
+    await mount.after_native("good", {"filenames": [str(reader.root / "src/Weight.cpp")]})
+    await hooks["PreCompact"]({}, None, None)
+    grep = await pre(
+        "Grep",
+        "grep",
+        {"pattern": "strictMode", "path": "source/src", "output_mode": "files_with_matches"},
+    )
+    assert "proof-1" in grep["additionalContext"]
+    batch = mount.searches["grep"]
+    assert bool(batch.navigation_metrics.get("index_used")) == (mode in {"partial", "indexed"})
+    hit = await mount.after_native("grep", {"filenames": list(batch.paths)})
+    assert "已有 proof-1 L1-4" in hit["hookSpecificOutput"]["additionalContext"]
+    assert len(proofs) == 1
+
+
+async def _read_rule(pre, hooks, key):
+    args = {"file_path": "source/src/Weight.cpp", "offset": 1, "limit": 4}
+    request = (await pre("Read", key, args))["updatedInput"]
+    file = dict(filePath=request["file_path"], content="", numLines=4, startLine=1, totalLines=4)
+    result = await hooks["PostToolUse"](
+        {"tool_name": "Read", "tool_response": {"type": "text", "file": file}}, key, None
+    )
+    text = result["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"]
+    assert "strictMode && qty > limit" in text and "return true" in text
+
+
+async def _navigation_sequence(indexed, monkeypatch, mode, complete=False):
+    from app.python_runtime import source_lookup
+    from backend.tests.test_code_source_search import source_hooks
+    from backend.tests.test_knowledge_runtime_dispatch import Remote, bridge
+
+    reader, sandbox, mount = indexed
+    budget, proofs, saved, save, scope, rpc = _navigation_case(indexed, monkeypatch, mode)
+    poll_name = "knowledge_get_source_operation"
+    save_name = "knowledge_save_code_answer"
+    prefix = "mcp__knowledge_mcp__"
+    client = bridge(Remote(), source_guard=mount)
+    monkeypatch.setattr(client, "_rpc", rpc)
+    extra = [prefix + k for k in (poll_name, save_name, "knowledge_search", "knowledge_svn_update")]
+    if client.symbol_enabled:
+        extra.append(source_lookup.SDK_NAME)
+    hooks = source_hooks(sandbox, budget, extra_tools=extra)
+
+    async def pre(name, key, args):
+        event = {"tool_name": name, "tool_input": args}
+        return (await hooks["PreToolUse"](event, key, None))["hookSpecificOutput"]
+
+    async def tool(name, key, args):
+        decision = await pre(prefix + name, key, args)
+        return await client.call_tool(name, decision["updatedInput"])
+
+    try:
+        target = "严格模式拒绝条件" if complete else "现场阈值"
+        await _admit_outcomes(tool, scope, save["question"], target)
+        await _navigate_symbols(tool, client, mode, scope, proofs)
+        save["result"]["coverage"]["outcome_claims"] = {target: None}
+        await _read_rule(pre, hooks, "entry")
+        await _recover_and_search(pre, hooks, reader, mount, mode, proofs)
+        save["result"].update(
+            support_status="partial", unknowns=[{"critical": True, "reason": target + "未核验"}]
+        )
+        claim = save["result"]["claims"][0]
+        claim.update(conclusion="严格模式且数量超过阈值时拒绝", evidence_ids=["proof-1"])
+        first = await tool(save_name, "attempt", save)
+        assert (
+            first.structured_content["error_code"] == "CODE_CRITICAL_REVIEW_REQUIRED" and not saved
+        )
+        await _read_rule(pre, hooks, "review")
+        claim["evidence_ids"].append("proof-2")
+        if complete:
+            save["result"].update(
+                support_status="supported", unknowns=[], answer=claim["conclusion"]
+            )
+            save["result"]["coverage"]["outcome_claims"][target] = claim["claim_id"]
+        final = await tool(save_name, "save", save)
+        assert not final.is_error and final.structured_content["index_state"] == (
+            "pending" if complete else "not_applicable"
+        )
+        assert saved == [save["result"]] and saved[0]["support_status"] == (
+            "supported" if complete else "partial"
+        )
+        assert [p["tool_call_id"] for p in proofs] == ["entry", "review"]
+        assert mount.critical_review.metrics["status"] == (
+            "new_evidence_cited" if complete else "unresolved"
+        )
+        assert mount.answers.coverage_metrics["required"] == 1
+        assert not mount.pending and mount.grant is None and not mount.evidence
+        assert budget.attempted == 10 + int(client.symbol_enabled)
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("mode", ["indexed", "disabled", "partial", "unavailable"])
+def test_navigation_to_partial_save_with_required_review(indexed, monkeypatch, mode):
+    """隔离 SDK 钩子与知识桥。合成现场阈值未知，任何索引状态都不能升格。"""
+    import asyncio
+
+    asyncio.run(_navigation_sequence(indexed, monkeypatch, mode))
+
+
+def test_navigation_to_verified_save_after_review(indexed, monkeypatch):
+    import asyncio
+
+    asyncio.run(_navigation_sequence(indexed, monkeypatch, "indexed", complete=True))
+
+
+@pytest.mark.parametrize(
+    "pattern,expected",
+    [
+        (r"\bsubmitWeight\s*\(", {"actions.js": [1]}),
+        (r"Weight::accept\(", {"Weight.cpp": [1]}),
+        (r"api\.accept\(", {"actions.js": [1]}),
+        (r"^function|称重超出范围", {"Weight.cpp": [2], "actions.js": [1]}),
+        (
+            r"\bstrictMode\b|\bsubmitWeight\b",
+            {"Weight.cpp": [2], "actions.js": [1], "view.vue": [1]},
+        ),
+        (r"strictMode$", {}),
+        (r"\b发布失败\b", {"Review.cpp": [2], "订单.cpp": [2]}),
+    ],
+)
+@pytest.mark.parametrize("mode", ["content", "files_with_matches"])
+def test_required_terms_only_filter_candidates(indexed, monkeypatch, pattern, expected, mode):
+    actual, batch = search(indexed, pattern, output_mode=mode)
+    assert batch.navigation_metrics["index_used"] == 1
+    assert batch.navigation_metrics["pattern_kind"] == 2
+    assert batch.navigation_metrics["index_excluded"] >= 25
+    assert not batch.term_lines and not batch.stopped_reason
+    assert batch.options["pattern"] == pattern
+    monkeypatch.setenv("CODE_SOURCE_INDEX_ENABLED", "false")
+    control, original = search(indexed, pattern, output_mode=mode)
+    assert list(actual.items()) == list(control.items())
+    assert actual == expected
+    assert batch.scanned < original.scanned and batch.scan_bytes < original.scan_bytes
+
+
+@pytest.mark.parametrize(
+    "pattern,opts,reason",
+    [
+        (r"\baccept\b|ok", {}, 2),
+        (r"\baccept\b|", {}, 3),
+        ("accept|other|one|two|three|four|five|six|seven", {}, 3),
+        (r"(?i)accept", {}, 3),
+        (r"(strict)?Mode", {}, 3),
+        (r"accept?", {}, 3),
+        (r"accept|[a-z]", {}, 3),
+        (r"accept\|strictMode", {}, 3),
+        (r"\bACCEPT\b", {"-i": True}, 1),
+        (r"api.accept", {}, 3),
+    ],
+)
+def test_unsafe_regex_branches_fall_back_together(indexed, monkeypatch, pattern, opts, reason):
+    actual, batch = search(indexed, pattern, **opts)
+    assert batch.navigation_metrics["index_fallback"] == 1
+    assert batch.navigation_metrics["pattern_fallback"] == reason
+    monkeypatch.setenv("CODE_SOURCE_INDEX_ENABLED", "false")
+    expected, original = search(indexed, pattern, **opts)
+    assert list(actual.items()) == list(expected.items())
+    assert (batch.scanned, batch.scan_bytes, batch.stopped_reason) == (
+        original.scanned,
+        original.scan_bytes,
+        original.stopped_reason,
+    )
+
+
+@pytest.mark.parametrize("pattern", ["[", r"\baccept\b|\q", r"accept("])
+def test_invalid_regex_stays_invalid(indexed, monkeypatch, pattern):
+    from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
+
+    for flag in ("true", "false"):
+        monkeypatch.setenv("CODE_SOURCE_INDEX_ENABLED", flag)
+        with pytest.raises(CodeKnowledgeError, match="CODE_SOURCE_SEARCH_INVALID"):
+            search(indexed, pattern)
+        assert indexed[1].usage() == (0, 0)
+
+
+def test_regex_respects_type_glob_and_stale_snapshot(indexed, monkeypatch):
+    args = dict(pattern=r"\baccept\b", type="cpp", glob="**/Weight.*")
+    expected = {"Weight.cpp": [1], "Weight.h": [2]}
+    assert search(indexed, **args)[0] == expected
+    indexed[0].grant["source_index_sha256"] = "f" * 64
+    actual, batch = search(indexed, **args)
+    assert batch.navigation_metrics["index_fallback"] == 4
+    assert actual == expected
+
+
+@pytest.mark.parametrize("limit", ["MAX_SCAN_BYTES", "MAX_ENUMERATED"])
+def test_regex_filter_keeps_budget_and_cleanup(indexed, monkeypatch, limit):
+    from app.python_runtime import code_source_search
+
+    monkeypatch.setattr(code_source_search, limit, 1)
+    _, sandbox, mount = indexed
+
+    async def run():
+        args = dict(pattern=r"\bstrictMode\b", path="source/src")
+        await mount.before_native("Grep", args, "limited")
+        assert mount.searches["limited"].navigation_metrics["index_used"]
+        result = await mount.after_native("limited", {"filenames": []})
+        assert "complete=false" in result["hookSpecificOutput"]["additionalContext"]
+        assert mount._metrics["limited"]["index_truncated"] == 1
+        assert not mount.pending and not mount.search_lock.locked()
+        assert sandbox.usage() == (0, 0)
+
+    import asyncio
+
+    asyncio.run(run())
+
+
+def test_regex_filter_incomplete_output_and_timeout_recovery(indexed, monkeypatch):
+    from app.modules.knowledge.infrastructure import code_source_index
+
+    reader, sandbox, _ = indexed
+    pattern = r"\baccept\b"
+    batch = SourceSearchBatch(sandbox, reader, search_options(dict(pattern=pattern, head_limit=1)))
+    try:
+        batch.prepare("src")
+        result = batch.render({"filenames": list(batch.paths)})
+        assert "complete=false" in result["hookSpecificOutput"]["additionalContext"]
+        assert len(result["hookSpecificOutput"]["updatedToolOutput"]["filenames"]) == 1
+    finally:
+        batch.close()
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(code_source_index, "open_snapshot", timeout)
+    actual, fallback = search(indexed, pattern)
+    assert actual == CASES[2][1] and fallback.navigation_metrics["index_fallback"] == 4
+    assert sandbox.usage() == (0, 0)
+
+
+async def _route(mount, pattern, call, *, branch=False, turn=0, path="source/src", **extra):
+    from app.python_runtime.code_investigation import CodeInvestigation
+
+    args = dict(pattern=pattern, path=path, output_mode="files_with_matches", **extra)
+    native = await mount.before_native("Grep", args, call)
+    assert native["pattern"] == pattern
+    mount.pending[call]["grep_turn"] = turn
+    batch = mount.searches[call]
+    result = await mount.after_native(
+        call,
+        {"filenames": list(batch.paths)},
+        **({"progress": CodeInvestigation(), "evidence": {}} if branch else {}),
+    )
+    hook = result["hookSpecificOutput"]
+    assert "lookup_source_symbol" not in str(hook["updatedToolOutput"])
+    shown = "lookup_source_symbol" in hook["additionalContext"]
+    assert shown == bool(mount._metrics[call].get("symbol_hint"))
+    return shown
+
+
+def test_targeted_symbol_routes_deduplicate_without_implicit_calls(indexed):
+    import asyncio
+
+    _, _, mount = indexed
+    mount.navigation_guide(symbols=True)
+
+    async def run():
+        assert await _route(mount, "submitWeight", "first", turn=1)
+        assert not await _route(mount, "strictMode", "same-turn", turn=1)
+        assert not await _route(mount, r"\bsubmitWeight\b", "repeat", turn=2)
+        assert await _route(mount, "strictMode", "second", turn=3)
+        assert await _route(mount, r"\baccept\s*\(", "third", turn=4)
+        assert not await _route(mount, "Order_State", "extra", turn=5)
+        assert mount.symbol_metrics["calls"] == 0 and not mount.evidence
+        assert mount.navigation_metrics["symbol_suggestions"] == 3
+
+    asyncio.run(run())
+
+
+def test_targeted_symbol_routes_skip_ineligible_and_already_located(indexed, monkeypatch):
+    import asyncio
+
+    reader, _, mount = indexed
+
+    async def run():
+        mount.navigation_guide(symbols=False)
+        assert not await _route(mount, "submitWeight", "off")
+        mount.navigation_guide(symbols=True)
+        assert not await _route(mount, "submitWeight", "branch", branch=True)
+        assert not await _route(mount, "submitWeight", "case", **{"-i": True})
+        assert not await _route(mount, "submitWeight", "file", path="source/src/actions.js")
+        assert not await _route(mount, "称重超出范围", "label")
+        assert not await _route(mount, "submitWeight|strictMode", "mixed")
+        mount.progress.read(str(reader.root / "src/Weight.cpp"), 1, 2, "read")
+        assert not await _route(mount, "strictMode", "covered")
+        result = await mount.lookup_symbol({"name": "submitWeight"}, lambda: None)
+        assert result["matches"] == []
+        assert not await _route(mount, "submitWeight", "checked")
+        sha = reader.grant.pop("source_index_sha256")
+        assert not await _route(mount, "MissingRule", "no-digest")
+        reader.grant["source_index_sha256"] = sha
+        monkeypatch.setenv("CODE_SOURCE_INDEX_ENABLED", "false")
+        assert not await _route(mount, "MissingRule", "disabled")
+        assert mount.navigation_metrics["symbol_suggestions"] == 0
+        assert mount.symbol_metrics["calls"] == 1
+
+    asyncio.run(run())
+
+
+def test_symbol_hint_state_expires_with_authorization(indexed):
+    import asyncio
+    from types import SimpleNamespace
+
+    reader, _, mount = indexed
+    mount.navigation_guide(symbols=True)
+
+    async def run():
+        assert await _route(mount, "strictMode", "first")
+        await mount.after_mcp(
+            "knowledge_save_code_answer",
+            SimpleNamespace(
+                is_error=False,
+                structured_content=dict(analysis_id=reader.grant["analysis_id"], saved=True),
+            ),
+            {},
+        )
+        assert not mount.symbol_enabled
+        mount.capability = {"capability_hash": "f" * 64}
+        reader.grant.update(analysis_id="new", capability_hash="f" * 64)
+        await mount.after_mcp(
+            "knowledge_get_source_operation",
+            SimpleNamespace(
+                is_error=False,
+                structured_content={"state": "succeeded", "source_access": dict(reader.grant)},
+            ),
+            {},
+        )
+        mount.navigation_guide(symbols=True)
+        assert await _route(mount, "strictMode", "next")
+        assert not mount.evidence and mount.symbol_metrics["calls"] == 0
+
+    asyncio.run(run())
+
+
+def test_virtual_dispatch_and_macros_still_need_real_references(indexed):
+    import asyncio
+
+    reader, _, mount = indexed
+    add_file(
+        reader,
+        "src/Dispatch.cpp",
+        b"#define CHECK_WEIGHT(x) x.accept(1)\nvoid invoke(Weight& w) { CHECK_WEIGHT(w); }\n",
+    )
+    add_file(reader, "src/Dispatch.h", b"struct Sink { virtual bool accept(int)=0; };\n")
+    publish(reader)
+    mount.navigation_guide(symbols=True)
+
+    async def run():
+        assert await _route(mount, "CHECK_WEIGHT", "macro")
+        absent = await mount.lookup_symbol({"name": "CHECK_WEIGHT"}, lambda: None)
+        assert not absent["matches"] and absent["status"] == "partial"
+        assert not mount.evidence
+        sites, _ = search(indexed, r"\bCHECK_WEIGHT\b")
+        assert sites == {"Dispatch.cpp": [1, 2]}
+        assert "CHECK_WEIGHT(w)" in reader.read("src/Dispatch.cpp", 2, 1)["text"]
+        targets, _ = search(indexed, r"\baccept\s*\(")
+        assert "Dispatch.h" in targets and "Other.cpp" in targets
+        assert "virtual" in reader.read("src/Dispatch.h", 1, 1)["text"]
+        assert not mount.evidence
 
     asyncio.run(run())

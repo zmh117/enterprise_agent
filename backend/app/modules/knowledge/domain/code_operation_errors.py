@@ -44,6 +44,14 @@ CODE_OPERATION_MESSAGES = {
     "CODE_IDEMPOTENCY_CONFLICT": "请求标识已用于不同操作",
     "CODE_QUESTION_MISMATCH": "保存问题与本次检索问题不一致",
     "CODE_CRITICAL_DEPENDENCY_UNKNOWN": "关键依赖仍未核实，答案只能保存为未完整核验",
+    "CODE_OUTCOME_COVERAGE_MISSING": (
+        "保存前请补全 coverage.outcome_claims，逐项使用 required_outcomes 的原名和已核实的 claim_id。"
+        "已有充分依据无需重读，未核实填 null 并按关键缺口处理。"
+    ),
+    "CODE_OUTCOME_COVERAGE_UNRESOLVED": "仍缺必查结果，不能提交确定答案。保留未知项，按 partial 或 conflicted 收尾。",
+    "CODE_REQUIRED_OUTCOMES_INVALID": (
+        "required_outcomes 必须是最多 100 项的不重复业务结果名称列表，每项 1 至 200 字，纯静态事实传 []"
+    ),
     "CODE_OUTCOME_CLAIM_INVALID": (
         "coverage.outcome_claims 应为 1 至 100 个结果名称到本次 claim_id 的映射，"
         "名称须为 1 至 200 字，未核实的结果填 null，无关问题省略该映射"

@@ -12,6 +12,7 @@ from app.modules.knowledge.application.retrieval_budget import current_budget, k
 from app.modules.knowledge.domain.code_answers import (
     CodeAnalysisContext,
     code_authorization_hash,
+    required_outcomes,
     utc_time,
 )
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError, ID, obj, validate
@@ -287,6 +288,7 @@ class CodeHistoryBridge:
         args: dict[str, Any],
         environment_id: str,
     ) -> dict[str, Any]:
+        targets = required_outcomes(args.get("required_outcomes"))
         receipt = self.receipts.read(
             args["search_id"], access=access, pin=pin, environment_id=environment_id
         )
@@ -354,7 +356,7 @@ class CodeHistoryBridge:
         )
         if previous:
             raise CodeKnowledgeError(previous["error_code"])
-        analysis = self.operations.begin(context, args["request_key"])
+        analysis = self.operations.begin(context, args["request_key"], outcomes=tuple(targets))
         operation = self.db.execute_one(
             f"SELECT * FROM {self.operations.t('code_svn_operation')} WHERE analysis_id=? AND request_key=?",
             (analysis["id"], analysis["request_key"]),

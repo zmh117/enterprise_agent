@@ -1,6 +1,7 @@
 """Original-Job readonly checkout guard and bounded, host-observed file evidence."""
 
 import asyncio
+import json
 import re
 import time
 from collections import deque
@@ -9,11 +10,13 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, TYPE_CHECKING, Protocol, TypeVar
 from threading import Event, Thread
+from uuid import uuid4
 from app.modules.knowledge.domain.normalization import digest
 from app.python_runtime.file_mcp_bridge import safe_meta
 
 from app.modules.knowledge.domain.code_answers import code_path
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
+from app.modules.knowledge.infrastructure import code_source_index
 from app.modules.knowledge.infrastructure.code_checkout_reader import CodeCheckoutReader
 from app.python_runtime.code_investigation import CodeInvestigation
 from app.python_runtime import source_lookup
@@ -76,6 +79,17 @@ class CodeSourceMount:
         self._stop = Event()
         self._monitor: Thread | None = None
         self.sandbox: JobSandbox | None = None
+        self.navigation_metrics = {
+            "guides": 0,
+            "symbol_guides": 0,
+            "symbol_suggestions": 0,
+            "symbol_coverage_hints": 0,
+            "resume_hints": 0,
+            "glob_directory_denials": 0,
+            "glob_same_turn_denials": 0,
+            "glob_later_repeat": 0,
+            "glob_later_corrected": 0,
+        }
         self.symbol_metrics = {
             "calls": 0,
             "duration_ms": 0,
@@ -93,6 +107,8 @@ class CodeSourceMount:
         self.evidence: deque[str] = deque(maxlen=8)
         self.parallel: InvestigationBatch | None = None
         self.progress = CodeInvestigation()
+        self.glob_example = ""
+        self.symbol_enabled = False
         self.resume_pending = False
 
     def start_monitor(self) -> None:
@@ -166,6 +182,62 @@ class CodeSourceMount:
             raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
         return observed
 
+    @staticmethod
+    def _glob_example(reader: CodeCheckoutReader) -> str:
+        paths = reader.grant["allowed_paths"]
+        if len(paths) != 1 or not paths[0] or not re.fullmatch(r"[\w./ -]{1,160}", paths[0]):
+            return ""
+        path = code_path(paths[0])
+        if not (reader.root / path).is_dir():
+            return ""
+        reader.tracked(path, directory=True)
+        return f'参数示例 Glob(path="source/{path}", pattern="**/*.cpp")。'
+
+    def navigation_guide(self, *, symbols: bool) -> str:
+        if self.grant is None or self.closing or self.answers.unavailable:
+            return ""
+        self.symbol_enabled = symbols
+        self.navigation_metrics["guides"] += 1
+        self.navigation_metrics["symbol_guides"] += int(symbols)
+        route = (
+            f"已知精确名称且仍需找定义，优先用 {source_lookup.SDK_NAME}(name)，同名可按 scope、path 消歧。"
+            if symbols
+            else ""
+        )
+        return (
+            route + "查业务文案或实际引用用授权范围内的 Grep。已知行段直接 Read。"
+            "定位候选不能作证，核验实际入口、例外和失败路径。"
+            "Glob 的 path 必填已确认的授权子目录，pattern 只填相对模式。"
+            + (self.glob_example or "目录不明时先受限 Grep 或 Read 已知文件，不猜目录。")
+        )
+
+    async def _validate_hint(self, grant: dict[str, Any]) -> None:
+        # 提示核验也须在保存前排空，但不额外消耗模型工具调用。
+        key = "hint-" + uuid4().hex
+        async with self.condition:
+            if self.closing or self.grant is not grant or self.answers.unavailable:
+                raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
+            self.pending[key] = {"tool": "hint"}
+        try:
+            await _tracked_io(self._recheck)
+        finally:
+            async with self.condition:
+                self.pending.pop(key, None)
+                self.condition.notify_all()
+        if self.closing or self.grant is not grant or self.answers.unavailable:
+            raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
+
+    async def mcp_context(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if not self.grant or self.closing or self.answers.unavailable:
+            return {}
+        hint = self.progress.take_mcp_hint(name, args)
+        if not hint:
+            return {}
+        await self._validate_hint(self.grant)
+        if name == source_lookup.NAME:
+            self.navigation_metrics["symbol_coverage_hints"] += 1
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": hint}}
+
     async def investigation_hint(self, name: str, args: dict[str, Any]) -> tuple[str, bool]:
         grant = self.grant
         if not grant or self.closing or self.answers.unavailable:
@@ -180,18 +252,27 @@ class CodeSourceMount:
                 for key in ("source_id", "checkout_id", "revision")
             )
         )
-        if not (duplicate or self.resume_pending):
-            return "", False
-        await _tracked_io(self._recheck)
-        if self.closing or self.grant != grant or self.answers.unavailable:
-            raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
+        if not duplicate:
+            if not self.resume_pending or name not in {
+                "Read",
+                "Glob",
+                "Grep",
+                source_lookup.SDK_NAME,
+            }:
+                return "", False
+            if name != source_lookup.SDK_NAME and self.sandbox is not None:
+                field = "file_path" if name == "Read" else "path"
+                target = self.sandbox.normalize_source_alias(name, args).get(field)
+                if target is not None and not self.owns_path(target):
+                    return "", False
         self.resume_pending = False
+        await self._validate_hint(grant)
         refs = ", ".join(self.evidence) or "none"
         return (
             f"Active analysis_id={grant['analysis_id']}, SVN r{grant['revision']}. "
             f"Recent verified evidence IDs and ranges: {refs}. "
-            "Continue within granted source/ paths. Reuse work/notes/ if present. "
-            "Do not repeat svn_update. Verify missing facts only, then save this analysis.",
+            "仅在授权范围继续，不重复更新 SVN。只列近期记录，编号和笔记不能证明业务结论。"
+            "同一事实已有充分原文时沿用原引用，优先补缺口。原文不可见、有矛盾或要求复核时重新 Read。",
             duplicate,
         )
 
@@ -356,7 +437,8 @@ class CodeSourceMount:
         progress: CodeInvestigation | None = None,
         evidence: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        progress = progress or self.progress
+        if progress is None:
+            progress = self.progress if evidence is None else CodeInvestigation()
         planner = self.parallel if evidence is None else None
         observed = self.pending.get(call_id)
         if observed is None:
@@ -367,80 +449,34 @@ class CodeSourceMount:
             name = observed["tool"]
             if name == "Grep":
                 self.reader.identity.check()
-                result = self.searches[call_id].render(response, progress=progress)
+                batch = self.searches[call_id]
+                result = batch.render(response, progress=progress)
+                symbols = (
+                    evidence is None
+                    and progress is self.progress
+                    and self.symbol_enabled
+                    and code_source_index.enabled()
+                    and self.grant.get("source_index_sha256")
+                    and not self.closing
+                    and not self.answers.unavailable
+                    and batch.navigation_metrics.get("index_fallback") != 4
+                )
+                result["hookSpecificOutput"]["additionalContext"] += progress.route_hint(
+                    batch.options,
+                    batch.navigation_metrics,
+                    batch.scanned,
+                    observed.get("grep_turn", 0),
+                    symbol=batch.definition_name() if symbols else "",
+                )
+                self.navigation_metrics["symbol_suggestions"] += batch.navigation_metrics.get(
+                    "symbol_hint", 0
+                )
                 result["hookSpecificOutput"]["additionalContext"] += _call_label(name, call_id)
                 if planner is not None:
                     result["hookSpecificOutput"]["additionalContext"] += planner.planning_hint()
                 return result
             if name == "Read":
-                # Only the real SDK text-Read output structure is accepted. A shape
-                # mismatch raises and is blocked by the fail-closed PostToolUse hook.
-                if (
-                    not isinstance(response, dict)
-                    or response.get("type") != "text"
-                    or not isinstance(response.get("file"), dict)
-                    or not {"filePath", "content", "numLines", "startLine", "totalLines"}
-                    <= response["file"].keys()
-                ):
-                    raise CodeKnowledgeError("CODE_SOURCE_READ_OUTPUT_UNSUPPORTED")
-                args = observed["arguments"]
-                data = await _tracked_io(
-                    self.reader.read, observed["path"], args["offset"], args["limit"]
-                )
-                if data != observed["data"]:
-                    raise CodeKnowledgeError("CODE_CHECKOUT_CHANGED")
-                proof = {k: v for k, v in data.items() if k != "text"}
-                proof.update(kind="file_read", relative_path=observed["path"], tool_call_id=call_id)
-                recorded = await _tracked_io(
-                    self.check,
-                    {
-                        "action": "evidence",
-                        "analysis_id": self.grant["analysis_id"],
-                        "evidence": proof,
-                    },
-                )
-                if evidence is not None:
-                    evidence[recorded["evidence_id"]] = (
-                        f"{observed['path']} L{data['line_start']}-{data['line_end']}"
-                    )
-                if evidence is None and self.parallel is not None and not self.parallel.active:
-                    self.parallel.reviewed.add(recorded["evidence_id"])
-                if evidence is None and self.critical_review is not None:
-                    self.critical_review.observe(self.grant["analysis_id"], recorded["evidence_id"])
-                self.answers.verified_read(self.grant["analysis_id"])
-                self.evidence.append(
-                    f"{recorded['evidence_id']} L{data['line_start']}-{data['line_end']}"
-                )
-                updated = deepcopy(response)
-                updated["file"].update(
-                    content=data["text"],
-                    filePath=args["file_path"],
-                    numLines=data["line_end"] - data["line_start"] + 1,
-                    startLine=data["line_start"],
-                )
-                return {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PostToolUse",
-                        "updatedToolOutput": updated,
-                        "additionalContext": "Host verified source evidence: "
-                        + recorded["evidence_id"]
-                        + "; SVN r"
-                        + str(recorded["svn_revision"])
-                        + "; lines "
-                        + str(data["line_start"])
-                        + "-"
-                        + str(data["line_end"])
-                        + _call_label(name, call_id)
-                        + progress.read(
-                            args["file_path"],
-                            data["line_start"],
-                            data["line_end"],
-                            recorded["evidence_id"],
-                            metrics=self._metrics[call_id],
-                        )
-                        + (planner.planning_hint() if planner is not None else ""),
-                    }
-                }
+                return await self._verified_read(call_id, observed, response, progress, evidence)
             # Search output contains only authorized tracked filenames, no excerpts.
             if not isinstance(response, dict) or not isinstance(response.get("filenames"), list):
                 raise CodeKnowledgeError("CODE_SOURCE_SEARCH_OUTPUT_UNSUPPORTED")
@@ -450,9 +486,98 @@ class CodeSourceMount:
                 if not isinstance(path, str) or not path.startswith(str(self.root) + "/"):
                     raise CodeKnowledgeError("CODE_SOURCE_PATH_DENIED")
                 await _tracked_io(self.reader.tracked, path[len(str(self.root)) + 1 :])
+            turn = observed.get("glob_turn", 0)
+            if 0 < progress.last_glob_turn < turn:
+                self.navigation_metrics["glob_later_corrected"] += 1
+            if not turn or turn > progress.last_glob_turn:
+                progress.last_glob_error = ""
+                progress.last_glob_turn = 0
             return {}
+        except CodeKnowledgeError as exc:
+            self._stop_on_integrity_failure(exc)
+            raise
         finally:
             await self.failed(call_id)
+
+    async def _verified_read(
+        self,
+        call_id: str,
+        observed: dict[str, Any],
+        response: Any,
+        progress: CodeInvestigation,
+        evidence: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        assert self.grant is not None and self.reader is not None
+        planner = self.parallel if evidence is None else None
+        # Only the real SDK text-Read output structure is accepted. A shape
+        # mismatch raises and is blocked by the fail-closed PostToolUse hook.
+        if (
+            not isinstance(response, dict)
+            or response.get("type") != "text"
+            or not isinstance(response.get("file"), dict)
+            or not {"filePath", "content", "numLines", "startLine", "totalLines"}
+            <= response["file"].keys()
+        ):
+            raise CodeKnowledgeError("CODE_SOURCE_READ_OUTPUT_UNSUPPORTED")
+        args = observed["arguments"]
+        data = await _tracked_io(self.reader.read, observed["path"], args["offset"], args["limit"])
+        if data != observed["data"]:
+            raise CodeKnowledgeError("CODE_CHECKOUT_CHANGED")
+        proof = {k: v for k, v in data.items() if k != "text"}
+        proof.update(kind="file_read", relative_path=observed["path"], tool_call_id=call_id)
+        recorded = await _tracked_io(
+            self.check,
+            {
+                "action": "evidence",
+                "analysis_id": self.grant["analysis_id"],
+                "evidence": proof,
+            },
+        )
+        label = json.dumps("source/" + observed["path"], ensure_ascii=False)
+        if len(label) > 180:
+            label = "（文件名过长，省略）"
+        ref = recorded["evidence_id"]
+        if evidence is not None:
+            evidence[ref] = f"{observed['path']} L{data['line_start']}-{data['line_end']}"
+        else:
+            if self.parallel is not None and not self.parallel.active:
+                self.parallel.reviewed.add(ref)
+            if self.critical_review is not None:
+                self.critical_review.observe(self.grant["analysis_id"], ref)
+            self.answers.verified_read(self.grant["analysis_id"])
+            self.evidence.append(f"{label} L{data['line_start']}-{data['line_end']} {ref}")
+        updated = deepcopy(response)
+        updated["file"].update(
+            content=data["text"],
+            filePath=args["file_path"],
+            numLines=data["line_end"] - data["line_start"] + 1,
+            startLine=data["line_start"],
+        )
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "updatedToolOutput": updated,
+                "additionalContext": "Host verified source evidence: "
+                + recorded["evidence_id"]
+                + "; SVN r"
+                + str(recorded["svn_revision"])
+                + "; lines "
+                + str(data["line_start"])
+                + "-"
+                + str(data["line_end"])
+                + _call_label("Read", call_id)
+                + " "
+                + label
+                + progress.read(
+                    args["file_path"],
+                    data["line_start"],
+                    data["line_end"],
+                    recorded["evidence_id"],
+                    metrics=self._metrics[call_id],
+                )
+                + (planner.planning_hint() if planner is not None else ""),
+            }
+        }
 
     async def lookup_symbol(
         self, arguments: dict[str, Any], check: Callable[[], None]
@@ -467,8 +592,6 @@ class CodeSourceMount:
                 or (self.parallel is not None and self.parallel.active)
             ):
                 raise CodeKnowledgeError("CODE_READ_GRANT_REQUIRED")
-            from uuid import uuid4
-
             call_id = "symbol-" + uuid4().hex
             self.pending[call_id] = {"tool": source_lookup.NAME}
             reader = self.reader
@@ -481,6 +604,14 @@ class CodeSourceMount:
             check()
             if self.closing:
                 raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
+            self.progress.symbol_checked(
+                arguments["name"], unavailable=result["status"] == "unavailable"
+            )
+            self.progress.remember_mcp_hint(
+                source_lookup.NAME,
+                arguments,
+                self.progress.symbol_hint(reader.root, result["matches"]),
+            )
             metrics["matches"] += len(result["matches"])
             metrics["truncated"] += int(result["truncated"])
             metrics["unavailable"] += int(result["status"] == "unavailable")
@@ -536,6 +667,7 @@ class CodeSourceMount:
                     arguments,
                     can_review=not self.closing and not self.answers.reminded and not self.pending,
                 )
+            self.answers.check_coverage(arguments)
             self.closing = True
             await self.condition.wait_for(lambda: not self.pending)
             if self.answers.unavailable:
@@ -573,17 +705,25 @@ class CodeSourceMount:
                 )
             ):
                 raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
-            if self.closing:
+            if self.closing or self.answers.unavailable:
                 raise CodeKnowledgeError("CODE_SOURCE_READS_CLOSED")
             if self.reader is None or grant != self.grant:
                 if self.pending:
                     raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
-                self.reader = CodeCheckoutReader(self.volume_root, grant)
+                reader = CodeCheckoutReader(self.volume_root, grant)
+                example = await _tracked_io(self._glob_example, reader)
+                if self.closing or self.answers.unavailable or self.pending:
+                    raise CodeKnowledgeError("CODE_SOURCE_GRANT_CHANGED")
+                self.reader = reader
+                self.glob_example = example
                 self.evidence.clear()
                 self.progress = CodeInvestigation()
+                self.symbol_enabled = False
                 self.resume_pending = False
             else:
                 self.reader.identity.check()
+                # 等价授权无需更换对象，在途提示仍以原授权身份复核。
+                grant = self.grant
             self.grant = grant
             # Tell the model the container-local root after host validation.
             value["source_access"] = {**access, "directory": str(self.reader.root)}
@@ -616,6 +756,8 @@ class CodeSourceMount:
             self.saved_analysis_id = value["analysis_id"]
             self.grant = None
             self.reader = None
+            self.glob_example = ""
+            self.symbol_enabled = False
             self.evidence.clear()
             self.progress = CodeInvestigation()
             self.resume_pending = False

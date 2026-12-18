@@ -6,7 +6,11 @@ from typing import Any
 
 from app.modules.agent.domain.runtime import ToolCallBudget
 from app.python_runtime.turn_budget import TurnBudget
-from app.modules.knowledge.domain.code_answers import normalized_question, outcome_claims
+from app.modules.knowledge.domain.code_answers import (
+    normalized_question,
+    outcome_claims,
+    required_outcomes,
+)
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
 
 _Scope = tuple[str, str, str, str, int]
@@ -57,6 +61,7 @@ class CriticalReview:
         self.analysis: str | None = None
         self.proofs: set[str] = set()
         self.missing_outcomes: set[str] = set()
+        self.declared_outcomes: set[str] = set()
         self.metrics: dict[str, Any] = {"status": "not_needed", "prompted": False, "reads": 0}
 
     def observe(self, analysis: str, proof: str) -> None:
@@ -76,6 +81,8 @@ class CriticalReview:
         # 同一个缺口也可能列在 unknowns 中。即使漏标，也不能忽略尚未核实的结果。
         critical = max(critical, len(missing))
         if self.analysis == analysis:
+            self.declared_outcomes.update(outcomes)
+            self.missing_outcomes.update(missing)
             if result["support_status"] == "supported":
                 reviewed = {
                     claim["claim_id"]
@@ -85,6 +92,7 @@ class CriticalReview:
                 if (
                     critical
                     or not reviewed
+                    or not self.declared_outcomes.issubset(outcomes)
                     or any(outcomes.get(name) not in reviewed for name in self.missing_outcomes)
                 ):
                     self.metrics["status"] = "missing_evidence"
@@ -99,6 +107,7 @@ class CriticalReview:
         # 即使预算不足以发起补查，也不能在纠正保存参数时删除已声明的缺口。
         self.analysis = analysis
         self.missing_outcomes = missing
+        self.declared_outcomes = set(outcomes)
         if (
             not can_review
             or self.turns.failure
@@ -107,7 +116,7 @@ class CriticalReview:
             or self.deadline - time.monotonic() < 30
         ):
             self.metrics["status"] = "no_review_budget" if can_review else "unavailable"
-            if missing and result["support_status"] == "supported":
+            if result["support_status"] == "supported":
                 raise CodeKnowledgeError("CODE_CRITICAL_DEPENDENCY_UNKNOWN")
             return
         self.metrics.update(status="requested", prompted=True)
@@ -126,6 +135,8 @@ class CodeAnswerFinalization:
         self._full_answers: dict[str, _Scope] = {}
         self._recovery_sent = False
         self._update_requested = False
+        self._coverage_reminded: set[str] = set()
+        self.coverage_metrics = dict(required=0, missing=0, corrections=0, corrected=0, rejected=0)
 
     def missing_grant(self) -> None:
         if self._last_scope is not None:
@@ -166,6 +177,31 @@ class CodeAnswerFinalization:
             return answer
         return _NOTICE + "\n\n" + answer
 
+    def check_coverage(self, arguments: dict[str, Any]) -> None:
+        """在读取排空前区分结构缺项和明确声明的关键未知。"""
+        analysis = arguments["analysis_id"]
+        result = arguments["result"]
+        targets = required_outcomes(self.analyses[analysis].get("required_outcomes"))
+        metrics = self.coverage_metrics
+        try:
+            outcomes = outcome_claims(result)
+        except CodeKnowledgeError:
+            metrics["rejected"] += 1
+            raise
+        missing = set(targets).difference(outcomes)
+        if missing and result["support_status"] == "supported":
+            metrics["missing"] += len(missing)
+            metrics["rejected"] += 1
+            if analysis in self._coverage_reminded:
+                raise CodeKnowledgeError("CODE_OUTCOME_COVERAGE_UNRESOLVED")
+            self._coverage_reminded.add(analysis)
+            metrics["corrections"] += 1
+            error = CodeKnowledgeError("CODE_OUTCOME_COVERAGE_MISSING")
+            error.diagnostic = {"missing_count": len(missing)}
+            raise error
+        if not missing and analysis in self._coverage_reminded:
+            metrics["corrected"] = 1
+
     def prepare(self, name: str, arguments: dict[str, Any]) -> None:
         if name == "knowledge_svn_update":
             search = self.searches.get(arguments["search_id"])
@@ -180,6 +216,7 @@ class CodeAnswerFinalization:
             ):
                 raise CodeKnowledgeError("CODE_SEARCH_CONTEXT_CHANGED")
             # A submitted update may still be in flight. Never ask to resubmit it on Stop.
+            required_outcomes(arguments.get("required_outcomes"))
             self._update_requested = True
         elif name == "knowledge_save_code_answer":
             search = self.analyses.get(arguments["analysis_id"])
@@ -220,8 +257,14 @@ class CodeAnswerFinalization:
             search = self.searches[arguments["search_id"]]
             if value["svn_revision"] != search["requested_revision"]:
                 raise CodeKnowledgeError("CODE_SEARCH_CONTEXT_CHANGED")
-            previous = self.analyses.setdefault(value["analysis_id"], search)
-            if previous != search:
+            bound = {
+                **search,
+                "required_outcomes": required_outcomes(arguments["required_outcomes"]),
+            }
+            if value["analysis_id"] not in self.analyses:
+                self.coverage_metrics["required"] += len(bound["required_outcomes"])
+            previous = self.analyses.setdefault(value["analysis_id"], bound)
+            if previous != bound:
                 raise CodeKnowledgeError("CODE_ANALYSIS_MISMATCH")
 
     def failed(self, code: str) -> None:
@@ -247,7 +290,7 @@ class CodeAnswerFinalization:
                     "源码定位在取得授权前被拒，历史消息和搜索片段不足以核验。"
                     "若已有匹配候选，用 knowledge_get_code_answer 读取同版本完整答案，"
                     "核对适用条件和例外，采纳时附内部引用。仍缺证据时用本次有效检索的 "
-                    "search_id 调用 knowledge_svn_update，按 operation_id 查询 "
+                    "search_id 调用 knowledge_svn_update，逐项填写 required_outcomes（纯事实传 []），按 operation_id 查询 "
                     "knowledge_get_source_operation 直到收到 source_access.directory，"
                     "再读取相关源码并保存。权限拒绝或预算不足时停止补查并明确哪些结论未核验。"
                 ),
@@ -261,7 +304,7 @@ class CodeAnswerFinalization:
             "reason": (
                 "本次源码分析尚无成功的结果保存回执。请在原任务剩余预算内调用一次 "
                 "knowledge_save_code_answer，然后给出业务回答。question 由宿主绑定成功检索；"
-                "涉及最终效果时保留执行过程，按路径填写 coverage.outcome_claims，未证实的结果填 null，不把受理写成完成。"
+                "对照 required_outcomes 原名及新增关键结果保留执行过程，按路径填写 coverage.outcome_claims，未证实的结果填 null，不把受理写成完成。"
                 "只使用本次实际取得的证据，关键证据不足或矛盾时保存 partial/conflicted，"
                 "不能为入库改成 supported。若之前的保存因传输故障结果不明，保持原 "
                 "request_key 和完整内容；参数错误仅按实际证据纠正。"

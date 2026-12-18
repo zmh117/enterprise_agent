@@ -40,9 +40,11 @@ class _Stopped(Exception):
 
 
 def _error(
-    code: str, *, name: str = "", issues: Any = None, meta: Any = None
+    code: str, *, name: str = "", issues: Any = None, meta: Any = None, missing: int = 0
 ) -> types.CallToolResult:
     payload = error_payload(name, {"error_code": code, "input_issues": issues})
+    if code == "CODE_OUTCOME_COVERAGE_MISSING" and 1 <= missing <= 100:
+        payload["missing_count"] = missing
     return call_tool_result(
         content=[types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
         structured_content=payload,
@@ -271,6 +273,27 @@ class KnowledgeMcpBridge:
                 return _error("knowledge_job_denied")
         return await self._remote_tool(name, arguments)
 
+    def _render_source_result(
+        self, name: str, arguments: dict[str, Any], result: types.CallToolResult
+    ) -> None:
+        """只在本地模型内容中追加指引，结构化数据仍由宿主核验。"""
+        if self.source_guard is not None and isinstance(result.structured_content, dict):
+            result.content = [
+                types.TextContent(
+                    type="text",
+                    text=json.dumps(result.structured_content, ensure_ascii=False),
+                )
+            ]
+            if (
+                name in {"knowledge_svn_update", "knowledge_get_source_operation"}
+                and result.structured_content.get("state") == "succeeded"
+                and isinstance(result.structured_content.get("source_access"), dict)
+            ):
+                guide = self.source_guard.navigation_guide(symbols=self.symbol_enabled)
+                if guide:
+                    result.content.append(types.TextContent(type="text", text=guide))
+                    self.source_guard.progress.remember_mcp_hint(name, arguments, guide)
+
     async def _remote_tool(self, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
         if name not in self.frozen or name not in KNOWLEDGE_TOOL_CONTRACTS:
             return _error("knowledge_job_denied")
@@ -319,13 +342,7 @@ class KnowledgeMcpBridge:
                     )
                 if self.source_guard is not None:
                     result = await self.source_guard.after_mcp(name, result, arguments)
-                    if isinstance(result.structured_content, dict):
-                        result.content = [
-                            types.TextContent(
-                                type="text",
-                                text=json.dumps(result.structured_content, ensure_ascii=False),
-                            )
-                        ]
+                    self._render_source_result(name, arguments, result)
                 return call_tool_result(
                     content=result.content,
                     structured_content=result.structured_content,
@@ -337,6 +354,8 @@ class KnowledgeMcpBridge:
             return await self._bounded(dispatch())
         except CodeKnowledgeError as exc:
             self._source_failed(exc.code)
+            if exc.code == "CODE_OUTCOME_COVERAGE_MISSING" and exc.diagnostic:
+                return _error(exc.code, missing=exc.diagnostic["missing_count"])
             return _error(exc.code)
         except _Stopped as exc:
             self._source_failed(exc.code)

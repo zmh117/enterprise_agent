@@ -126,3 +126,30 @@ def test_internal_reference_removal_preserves_business_conditions_and_other_mark
     )
     assert strip_code_answer_references(internal) == visible
     assert strip_code_answer_references(visible) == visible
+
+
+def test_navigation_preserves_direct_reuse_and_reference_checks():
+    skill = SkillLoader().freeze_versioned(("code-business-query",))["code-business-query"]
+    for rules in (skill["content"], CODE_ANSWER_PRESENTATION_INSTRUCTIONS):
+        assert "同版本答案已充分时直接复用" in rules
+        assert "已知行段直接 Read，查业务文案或引用用 Grep" in rules
+        assert "已知精确名称、仍需找定义时优先使用" in rules
+        assert "旧编号不能代替新证据" in rules and "已读行段不能证明结论" in rules
+        assert "声明、重载、宏、虚调用" in rules and "定位结果不能作为证据" in rules
+
+
+def test_coverage_policy_applies_to_reuse_and_original_questions():
+    skill = SkillLoader().freeze_versioned(("code-business-query",))["code-business-query"]
+    for text in (skill["content"], CODE_ANSWER_PRESENTATION_INSTRUCTIONS):
+        for expected in (
+            "required_outcomes",
+            "纯静态事实传 []",
+            "不同入口",
+            "撤回或失败后的实际状态",
+            "新增的关键分支",
+            "不得删项",
+            "旧答案证据充分可直接复用",
+            "缺项只确认有依据的部分",
+        ):
+            assert expected in text
+    assert "required_outcomes" in MCP_TOOL_MANIFEST["knowledge_save_code_answer"].description

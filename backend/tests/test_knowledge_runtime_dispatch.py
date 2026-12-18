@@ -104,7 +104,7 @@ class Remote:
         )
 
 
-def bridge(remote, **kwargs):
+def bridge(remote, *, omit="", **kwargs):
     return KnowledgeMcpBridge(
         sdk=load_claude_agent_sdk(),
         url="http://knowledge-mcp:9108/mcp",
@@ -112,6 +112,7 @@ def bridge(remote, **kwargs):
         frozen={
             name: tool_schema_hash(contract.input_schema)
             for name, contract in KNOWLEDGE_TOOL_CONTRACTS.items()
+            if name != omit
         },
         timeout=kwargs.pop("timeout", 2),
         transport=httpx.MockTransport(remote.handle),
@@ -265,3 +266,138 @@ def test_frozen_contract_and_invalid_arguments_never_dispatch():
             await client.close()
 
     asyncio.run(run())
+
+
+async def reject_legacy_update(session, update, calls, mount):
+    stale = update.copy()
+    stale.pop("required_outcomes")
+    denied = await session.call_tool("knowledge_svn_update", stale)
+    assert denied.is_error and not calls
+    assert not mount.answers.analyses
+
+
+@pytest.mark.parametrize("poll", [False, True])
+@pytest.mark.parametrize("mode", ["enabled", "disabled", "incomplete"])
+def test_sdk_navigation_only_after_verified_grant(tmp_path, monkeypatch, poll, mode):
+    from app.python_runtime.code_source_mount import CodeSourceMount
+    from app.python_runtime import source_lookup
+    from backend.tests.support.code_search_fixture import make_reader
+
+    monkeypatch.setenv("CODE_SOURCE_INDEX_ENABLED", "false" if mode == "disabled" else "true")
+    reader = make_reader(tmp_path)
+    scope = dict(environment="test", knowledge_base_id="kb")
+    source = dict(source_id="synthetic-source", checkout_id="synthetic-checkout")
+    grant = dict(reader.grant, **source, generation=1, capability_hash="f" * 64)
+    mount = CodeSourceMount(
+        root=tmp_path,
+        capability=dict(contract="code-source-capability/v3", capability_hash="f" * 64),
+        check=lambda _: grant.copy(),
+    )
+    mount.answers.searches["search"] = dict(
+        **scope, **source, requested_revision=7, question="合成"
+    )
+    update = dict(
+        **scope,
+        **source,
+        search_id="search",
+        revision=7,
+        request_key="test",
+        reason="核验",
+        required_outcomes=[" 撤回 ", "完成"],
+    )
+    operation = dict(**scope, operation_id="op")
+    response = dict(state="running", analysis_id=grant["analysis_id"], svn_revision=7)
+    calls = []
+
+    async def rpc(method, params, **kwargs):
+        calls.append(params["name"])
+        return {"content": [], "structuredContent": response.copy()}
+
+    async def run():
+        client = bridge(
+            Remote(),
+            source_guard=mount,
+            omit="knowledge_save_code_answer" if mode == "incomplete" else "",
+        )
+        monkeypatch.setattr(client, "_rpc", rpc)
+        try:
+            async with InMemoryTransport(client.server["instance"]) as streams:
+                async with ClientSession(*streams) as session:
+                    await session.initialize()
+                    available = {t.name for t in (await session.list_tools()).tools}
+                    assert (source_lookup.NAME in available) == (mode == "enabled")
+                    await reject_legacy_update(session, update, calls, mount)
+                    if poll:
+                        waiting = await session.call_tool("knowledge_svn_update", update)
+                        assert not waiting.is_error and len(waiting.content) == 1
+                        assert mount.grant is None
+                    response.update(state="succeeded", source_access=grant)
+                    result = await session.call_tool(
+                        "knowledge_get_source_operation" if poll else "knowledge_svn_update",
+                        operation if poll else update,
+                    )
+                    assert not result.is_error and len(result.content) == 2
+                    assert mount.answers.analyses[grant["analysis_id"]]["required_outcomes"] == [
+                        "完成",
+                        "撤回",
+                    ]
+                    assert json.loads(result.content[0].text) == result.structured_content
+                    guide = result.content[1].text
+                    assert "实际引用" in guide and "已知行段直接 Read" in guide
+                    assert (source_lookup.SDK_NAME in guide) == (mode == "enabled")
+                    await check_grant_hook(
+                        mount, calls[-1], operation if poll else update, result, guide
+                    )
+                    assert len(calls) == len(client.timings) == 1 + int(poll)
+                    response.update(state="failed", source_access=None)
+                    failed = await session.call_tool("knowledge_get_source_operation", operation)
+                    assert (
+                        len(failed.content) == 1
+                        and source_lookup.NAME not in failed.content[0].text
+                    )
+                    response.update(state="succeeded", source_access=dict(grant, revision=8))
+                    denied = await session.call_tool("knowledge_get_source_operation", operation)
+                    assert denied.is_error and source_lookup.NAME not in str(denied.content)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+async def check_grant_hook(mount, name, args, result, guide):
+    # 实际 CLI 对含 structuredContent 的 MCP 结果只传递结构化正文。
+    from app.python_runtime.mcp_config import _source_post_tool
+
+    event = {
+        "tool_name": "mcp__knowledge_mcp__" + name,
+        "tool_input": args,
+        "tool_response": result.content[0].text,
+    }
+    post = await _source_post_tool(mount, set(), event, "admission")
+    assert post["hookSpecificOutput"]["additionalContext"] == guide
+    assert await _source_post_tool(mount, set(), event, "replay") == {}
+
+
+def test_svn_guide_examples_match_the_published_contract():
+    from pathlib import Path
+    from app.shared.knowledge_tool_errors import input_issues
+
+    name = "knowledge_svn_update"
+    schema = KNOWLEDGE_TOOL_CONTRACTS[name].input_schema
+    assert "required_outcomes" in schema["required"]
+    guide = Path("docs/svn-source-index.md").read_text()
+    base = dict(
+        environment="demo",
+        knowledge_base_id="kb",
+        source_id="src",
+        checkout_id="checkout",
+        revision=7,
+        search_id="sid",
+        reason="合成",
+        request_key="key",
+    )
+    assert input_issues(name, base)
+    for targets in [[], ["完成后的库存", "撤回后的库存"]]:
+        field = {"required_outcomes": targets}
+        assert json.dumps(field, ensure_ascii=False, separators=(",", ":")) in guide
+        assert not input_issues(name, {**base, **field})

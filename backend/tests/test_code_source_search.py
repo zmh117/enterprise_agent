@@ -1109,3 +1109,139 @@ def test_missing_path_after_grant_never_searches_root_or_repeats_update(setup):
         assert sandbox.normalize_source_alias("Grep", {"path": invalid}) == {"path": invalid}
 
     asyncio.run(run())
+
+
+def source_hooks(sandbox, budget, turns=None, extra_tools=()):
+    sdk = SimpleNamespace(hook_matcher=lambda **kwargs: SimpleNamespace(**kwargs))
+    context = SimpleNamespace(
+        timeout_seconds=300,
+        effective_tool_names=("Glob", "Grep", "Read", *extra_tools),
+        mcp_bindings=(),
+    )
+    return {
+        key: items[0].hooks[0]
+        for key, items in _code_source_hook_options(sdk, sandbox, context, budget, turns)[
+            "hooks"
+        ].items()
+    }
+
+
+def test_glob_correction_preserves_denials_and_resets_on_success(setup):
+    reader, sandbox, mount = setup
+    budget = ToolCallBudget(7)
+    hooks = source_hooks(sandbox, budget)
+
+    async def glob(identifier, **args):
+        event = {"tool_name": "Glob", "tool_input": {"pattern": "**/*.cpp", **args}}
+        return (await hooks["PreToolUse"](event, identifier, None))["hookSpecificOutput"]
+
+    async def run():
+        first = await glob("missing", pattern="private-pattern")
+        assert first["permissionDecision"] == "deny"
+        reason = first["permissionDecisionReason"]
+        assert (
+            "CODE_SOURCE_DIRECTORY_REQUIRED" in reason and "pattern" in reason and "path" in reason
+        )
+        assert "private-pattern" not in reason and str(reader.root) not in reason
+        assert "停止原样重试" in str(await glob("again", path="."))
+        root = await glob("root", path="source")
+        assert "CODE_SOURCE_GLOB_DIRECTORY_REQUIRED" in str(root) and "收窄" in str(root)
+        assert not mount.pending and not mount.searches and budget.attempted == 3
+        assert set(mount.tool_denials) == {"missing", "again", "root"}
+        assert "停止原样重试" in str(await glob("broad", path="source"))
+        corrected = await glob("ok", path="source/src")
+        assert corrected["updatedInput"]["path"] == str(reader.root / "src")
+        await mount.after_native("ok", {"filenames": [str(reader.root / "src/Review.cpp")]})
+        assert "停止原样重试" not in str(await glob("fresh", path="source"))
+        narrowed = await glob("prefix", path="source", pattern="src/**/*.cpp")
+        assert narrowed["updatedInput"] == corrected["updatedInput"]
+        await mount.after_native("prefix", {"filenames": []})
+        assert budget.attempted == 7 and not mount.pending
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("state", ["scope", "escape", "link", "revoked", "closed"])
+def test_glob_recovery_cannot_mask_path_or_lease_failure(setup, state):
+    reader, sandbox, mount = setup
+    hooks = source_hooks(sandbox, ToolCallBudget(5))
+    path = "source/src"
+    if state == "link":
+        (reader.root / "src").rename(reader.root / "moved")
+        (reader.root / "src").symlink_to(reader.root / "moved")
+    elif state == "scope":
+        path = "source/other"
+    elif state == "escape":
+        path = "source/../other"
+    elif state == "revoked":
+        mount.check = lambda _: dict(reader.grant, allowed_paths=[])
+    else:
+        mount.closing = True
+    event = {"tool_name": "Glob", "tool_input": {"path": path, "pattern": "*.cpp"}}
+    result = asyncio.run(hooks["PreToolUse"](event, "blocked", None))["hookSpecificOutput"]
+    assert result["permissionDecision"] == "deny"
+    assert "DIRECTORY_REQUIRED" not in str(result) and "pattern" not in str(result)
+    assert not mount.pending and not mount.progress.last_glob_error
+
+
+def test_directory_guidance_stays_out_of_grep_and_workspace_glob(setup):
+    _, sandbox, mount = setup
+    hooks = source_hooks(sandbox, ToolCallBudget(6))
+    sandbox.code_notes_only = False
+    (sandbox.path / "work/notes").mkdir(exist_ok=True)
+
+    async def run():
+        grep = {"tool_name": "Grep", "tool_input": {"pattern": "missing"}}
+        denied = await hooks["PreToolUse"](grep, "grep", None)
+        assert "CODE_SOURCE_DIRECTORY_REQUIRED" in str(denied)
+        assert not mount.progress.last_glob_error and "pattern 只填" not in str(denied)
+        for path in ("inputs", "work/notes"):
+            event = {"tool_name": "Glob", "tool_input": {"path": path, "pattern": "*.md"}}
+            result = (await hooks["PreToolUse"](event, path, None))["hookSpecificOutput"]
+            assert result["permissionDecision"] == "allow"
+            assert "additionalContext" not in result and not mount.pending
+            assert await hooks["PostToolUse"](event, path, None) == {}
+
+    asyncio.run(run())
+
+
+def test_coverage_keeps_individual_proofs_gaps_and_unknown_end():
+    from app.python_runtime.code_investigation import CodeInvestigation
+
+    p = CodeInvestigation()
+    path = "src/a.cpp"
+    p.read(path, 35, 50, "B")
+    p.read(path, 10, 30, "A")
+    partial = p.coverage(path, 20, 45)
+    assert "A L10-30" in partial and "B L35-50" in partial and "未读 L31-34" in partial
+    assert p.coverage("other/a.cpp", 20, 45) == p.coverage(path, 31, 34) == ""
+    assert "只定位起始行" in p.coverage(path, 20, None)
+    assert "B " not in p.coverage(path, 20, None)
+    p.read(path, 31, 32, "C")
+    p.read(path, 32, 34, "D")
+    assert "未读" not in p.coverage(path, 20, 45)
+    metrics = {}
+    hint = p.read(path, 20, 45, "recheck", metrics=metrics)
+    assert "A L10-30" in hint and "D L32-34" in hint and "必要时重读" in hint
+    assert metrics["read_lines"] == metrics["overlap_lines"] == 26
+    for i in range(60, 200, 2):
+        p.read(path, i, i, f"test-{i}")
+    limited = p.coverage(path, 1, 220)
+    assert "引用省略" in limited and "缺口省略" in limited and len(limited) < 800
+
+
+def test_broad_route_counts_scanned_files_scopes_and_turns():
+    from app.python_runtime.code_investigation import CodeInvestigation
+
+    progress = CodeInvestigation()
+    options = search_options({"pattern": "DO_NOT_COPY", "path": "src"})
+    metrics = dict(index_fallback=1, pattern_fallback=3)
+    assert not progress.route_hint(options, metrics, 511, 1)
+    assert not progress.route_hint(options, {"index_used": 1}, 512, 1)
+    hint = progress.route_hint(options, metrics, 512, 1)
+    assert "跨目录" in hint and metrics["broad_hint"] == 1
+    assert "DO_NOT_COPY" not in hint + str(metrics)
+    assert not progress.route_hint(dict(options, path="other"), metrics, 513, 1)
+    assert not progress.route_hint(options, metrics, 513, 2)
+    assert progress.route_hint(dict(options, path="other"), metrics, 513, 2)
+    assert progress.route_hint(options, dict(index_fallback=1, pattern_fallback=2), 512, 3)

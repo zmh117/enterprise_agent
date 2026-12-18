@@ -11,6 +11,7 @@ from app.modules.knowledge.domain.code_answers import (
     normalized_question,
     outcome_claims,
     path_in_scope,
+    required_outcomes,
     utc_time,
 )
 from app.modules.knowledge.domain.code_contracts import CodeKnowledgeError
@@ -62,7 +63,7 @@ class CodeAnswerStore(CodeAnalysisStore):
         question = normalized_question(question)
         if digest(question) != context.question_hash:
             raise CodeKnowledgeError("CODE_QUESTION_MISMATCH")
-        self._result(result)
+        outcomes = self._result(result)
         request_hash = digest([request_key, question, visibility_scope, result])
         with self.db.unit_of_work():
             self._owner(context)
@@ -76,6 +77,13 @@ class CodeAnswerStore(CodeAnalysisStore):
                 return self._saved(analysis)
             self._saving(context, analysis, checkout)
             supported = result["support_status"] == "supported"
+            # 准入目标只能来自本次锁定的分析，不能从保存请求恢复。
+            targets = required_outcomes(
+                json_value(analysis["report_json"]).get("required_outcomes")
+            )
+            omitted = sorted(set(targets).difference(outcomes))
+            if supported and omitted:
+                raise CodeKnowledgeError("CODE_OUTCOME_COVERAGE_MISSING")
             evidence = self._evidence(analysis, result, visibility_scope) if supported else {}
             revision_id = (
                 self._persist(context, analysis, question, visibility_scope, result, evidence)
@@ -91,6 +99,8 @@ class CodeAnswerStore(CodeAnalysisStore):
                     request_hash,
                     canonical_json(
                         {
+                            "required_outcomes": targets,
+                            "omitted_outcomes": omitted,
                             "coverage": result["coverage"],
                             "unknowns": result["unknowns"],
                             "answer": result["answer"],
@@ -105,7 +115,7 @@ class CodeAnswerStore(CodeAnalysisStore):
             return self._saved(self.row("code_analysis", analysis_id))
 
     @staticmethod
-    def _result(result: dict[str, Any]) -> None:
+    def _result(result: dict[str, Any]) -> dict[str, str | None]:
         bounded_json(result, expected=dict, limit=128 * 1024)
         required = {
             "title",
@@ -142,6 +152,7 @@ class CodeAnswerStore(CodeAnalysisStore):
             or any(not isinstance(v, dict) or v.get("critical", True) for v in result["unknowns"])
         ):
             raise CodeKnowledgeError("CODE_CRITICAL_DEPENDENCY_UNKNOWN")
+        return outcomes
 
     def _saving(
         self, context: CodeAnalysisContext, analysis: dict[str, Any], checkout: dict[str, Any]

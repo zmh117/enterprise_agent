@@ -196,6 +196,7 @@ def mount(tmp_path):
 
     mount = CodeSourceMount(root=root, capability={"capability_hash": "f" * 64}, check=check)
     mount.answers.analyses["analysis"] = {
+        "required_outcomes": [],
         "question": "Synthetic code question",
         "environment": "env-a",
         "knowledge_base_id": "kb",
@@ -221,6 +222,7 @@ def test_native_read_replaced_only_after_host_evidence_and_save_waits(mount):
                 "knowledge_save_code_answer",
                 {
                     "analysis_id": "analysis",
+                    "result": {"coverage": {}, "support_status": "partial"},
                     "environment": "env-a",
                     "knowledge_base_id": "kb",
                 },
@@ -449,3 +451,95 @@ def test_source_denial_field_survives_an_already_denied_sdk_event(mount):
         0
     ]
     assert "正则语法" in audited["failure"]["safe_message"]
+
+
+@pytest.mark.parametrize("paths", [["src"], ["src/Review.cpp"], [""], ["src", "other"]])
+def test_glob_example_is_a_single_verified_directory(tmp_path, paths, monkeypatch):
+    from backend.tests.support.code_search_fixture import make_reader
+
+    reader = make_reader(tmp_path)
+    grant = dict(
+        reader.grant,
+        allowed_paths=paths,
+        capability_hash="cap",
+        source_id="s",
+        checkout_id="co",
+        generation=1,
+    )
+    mount = CodeSourceMount(
+        root=tmp_path, capability={"capability_hash": "cap"}, check=lambda _: grant
+    )
+    monkeypatch.setattr(
+        type(reader), "search_candidates", lambda *_: pytest.fail("unexpected walk")
+    )
+    result = SimpleNamespace(
+        is_error=False, structured_content={"state": "succeeded", "source_access": grant}
+    )
+    asyncio.run(mount.after_mcp("knowledge_get_source_operation", result, {}))
+    guide = mount.navigation_guide(symbols=False)
+    assert str(tmp_path) not in guide and "other" not in guide
+    if paths == ["src"]:
+        assert 'Glob(path="source/src", pattern="**/*.cpp")' in guide
+    else:
+        assert "Glob(path=" not in guide and "不猜目录" in guide
+    mount.closing = True
+    assert not mount.navigation_guide(symbols=True)
+
+
+@pytest.mark.parametrize("change", ["generation", "analysis_id", "revision", "allowed_paths"])
+def test_recovery_is_scoped_to_completed_parent_reads(tmp_path, change):
+    from app.modules.agent.domain.runtime import ToolCallBudget
+    from app.python_runtime.job_sandbox import JobSandboxManager
+    from backend.tests.support.code_search_fixture import make_reader
+    from backend.tests.test_code_source_search import source_hooks
+
+    reader = make_reader(tmp_path / "volume")
+    grant = dict(reader.grant, generation=1, source_id="s", checkout_id="c")
+
+    def check(value):
+        if value["action"] == "evidence":
+            return dict(evidence_id="proof-1", svn_revision=7)
+        return grant.copy()
+
+    source = CodeSourceMount(root=tmp_path / "volume", capability={}, check=check)
+    source.grant, source.reader = grant, reader
+    sandbox = JobSandboxManager(tmp_path / "jobs").create("test")
+    sandbox.source_mount = source
+    hooks = source_hooks(sandbox, ToolCallBudget(12))
+    event = {"tool_name": "Read", "tool_input": {"file_path": "source/src/Review.cpp", "limit": 1}}
+    before = hooks["PreToolUse"]
+
+    async def run():
+        one = await before(event, "first", None)
+        assert not source.evidence and source.progress.progress_counts[0] == 0
+        path = one["hookSpecificOutput"]["updatedInput"]["file_path"]
+        response = dict(
+            type="text", file=dict(filePath=path, content="", numLines=1, startLine=1, totalLines=3)
+        )
+        await source.after_native("first", response)
+        denied = await before(
+            {"tool_name": "Glob", "tool_input": {"pattern": "*.cpp"}}, "bad", None
+        )
+        assert "proof-1" not in str(denied) and source.resume_pending
+        assert (await source.investigation_hint("Read", {"file_path": "inputs/private"})) == (
+            "",
+            False,
+        )
+        assert source.resume_pending
+        for key in ("recovered", "compact"):
+            result = (await before(event, key, None))["hookSpecificOutput"]
+            hint = result["additionalContext"]
+            assert 'source/src/Review.cpp" L1-1 proof-1' in hint and str(tmp_path) not in hint
+            assert result["updatedInput"]["limit"] == 1 and "重新 Read" in hint
+            await source.failed(key)
+            assert source.progress.progress_counts[0] == 1
+            await hooks["PreCompact"]({}, None, None)
+        source.check = lambda _: {**grant, change: "changed"}
+        result = await before(event, "changed", None)
+        assert "proof-1" not in str(result) and "CODE_SOURCE_GRANT_CHANGED" in str(result)
+        assert not source.pending and source.closing
+
+    try:
+        asyncio.run(run())
+    finally:
+        sandbox.cleanup()

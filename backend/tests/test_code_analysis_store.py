@@ -182,3 +182,20 @@ def test_rolled_back_or_late_update_cannot_authorize_an_orphan(workspace):
     row = store.row("code_checkout", checkout["id"])
     assert row["source_index_sha256"] is None and row["writer_operation_id"] == op
     assert store.row("code_analysis", analysis["id"])["read_acquired_at"] is None
+
+
+@pytest.mark.parametrize("revision", [100, 101])
+def test_required_outcomes_survive_admission_and_are_isolated(workspace, revision):
+    from app.modules.knowledge.infrastructure.code_checkout_store import json_value
+
+    runtime, store, source, checkout, _ = workspace
+    ctx = analysis_context(runtime, source, checkout, key="a", revision=revision)
+    row = store.begin(ctx, "start", outcomes=("A", "B"))
+    for changed in [(), ("A",), ("A", "C"), ("A", "B", "C")]:
+        with pytest.raises(CodeKnowledgeError, match="CODE_IDEMPOTENCY_CONFLICT"):
+            store.begin(ctx, "start", outcomes=changed)
+    first = confirm(store, ctx, row)
+    other = analysis_context(runtime, source, checkout, key="b", revision=revision)
+    second = store.begin(other, "start", outcomes=("C",))
+    assert json_value(first["report_json"])["required_outcomes"] == ["A", "B"]
+    assert json_value(second["report_json"])["required_outcomes"] == ["C"]

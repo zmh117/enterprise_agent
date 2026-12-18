@@ -1,8 +1,24 @@
 """同一读取授权内的定位和证据提示。只影响下一步建议，不裁剪结果或限制后续工具。"""
 
+from pathlib import Path
 from typing import Any
 
 from app.modules.knowledge.domain.normalization import digest
+
+
+def _gaps(start: int, end: int, ranges: list[tuple[int, int, str]]) -> list[tuple[int, int]]:
+    """仅为计算缺口合并闭区间，逐条证据边界不变。"""
+    gaps = []
+    cursor = start
+    for left, right, _ in sorted(ranges):
+        if left > end:
+            break
+        if left > cursor:
+            gaps.append((cursor, left - 1))
+        cursor = max(cursor, right + 1)
+    if cursor <= end:
+        gaps.append((cursor, end))
+    return gaps
 
 
 def _windows(
@@ -45,8 +61,16 @@ class CodeInvestigation:
         # 仅在当前授权和调查分支内保留元数据，条数受 Job 工具预算约束。
         self._reads: dict[str, list[tuple[int, int, str]]] = {}
         self._read_count = 0
+        self.last_glob_error = ""
+        self.last_glob_turn = 0
+        self._mcp_hints: dict[str, str] = {}
         self._queries: set[str] = set()
         self._broad_scopes: set[str] = set()
+        self._fallback_scopes: set[str] = set()
+        self._last_route_turn = 0
+        self._symbol_names: set[str] = set()
+        self._symbol_suggestions = 0
+        self.symbol_unavailable = False
         self._search_count = 0
         self._since_read = 0
 
@@ -54,6 +78,62 @@ class CodeInvestigation:
     def progress_counts(self) -> tuple[int, int, int]:
         """只返回调查计数，不向审计暴露路径和查询。"""
         return self._read_count, len(self._reads), self._search_count
+
+    def coverage(self, path: str, start: int, end: int | None) -> str:
+        """只提示与本次定位相交的真实证据。符号可能只有起点。"""
+        last = start if end is None else end
+        ranges = [
+            entry
+            for entry in self._reads.get(digest(path), [])
+            if entry[0] <= last and entry[1] >= start
+        ]
+        if not ranges:
+            return ""
+        parts = []
+        for a, b, ref in reversed(ranges[-4:]):
+            entry = f"{ref} L{a}-{b}"
+            if len(entry) > 128:
+                break
+            parts.append(entry)
+        summary = "已读 " + "、".join(parts)
+        if len(parts) < len(ranges):
+            summary += "（部分引用省略）"
+        if end is None:
+            return summary + "，只定位起始行，须核验实现范围"
+        gaps = _gaps(start, end, ranges)
+        if gaps:
+            summary += "，未读 " + "、".join(f"L{a}-{b}" for a, b in gaps[:4])
+            if len(gaps) > 4:
+                summary += "（其余缺口省略）"
+        return summary
+
+    def symbol_hint(self, root: Path, matches: list[dict[str, Any]]) -> str:
+        # 只关联宿主刚验证过的定位结果。PostToolUse 的正文不作为可信数据。
+        if not self._reads:
+            return ""
+        parts: list[str] = []
+        for n, match in enumerate(matches, 1):
+            path = str(root / match["path"].removeprefix("source/"))
+            hint = self.coverage(path, match["line"], match["end"])
+            if hint:
+                entry = f"候选 #{n} {hint}"
+                if len(parts) >= 4 or sum(map(len, parts)) + len(entry) > 1200:
+                    parts.append("其余提示省略")
+                    break
+                parts.append(entry)
+        return "。".join(parts) + "。已读不等于结论成立，按需扩读复核。" if parts else ""
+
+    def remember_mcp_hint(self, name: str, args: dict[str, Any], hint: str) -> None:
+        # SDK 可能只传递结构化结果。仅将主执行的已验证指引关联到对应后置钩子。
+        key = digest([name, args])
+        self._mcp_hints.pop(key, None)
+        if hint:
+            if len(self._mcp_hints) >= 4:
+                self._mcp_hints.pop(next(iter(self._mcp_hints)))
+            self._mcp_hints[key] = hint
+
+    def take_mcp_hint(self, name: str, args: dict[str, Any]) -> str:
+        return self._mcp_hints.pop(digest([name, args]), "")
 
     def read(
         self,
@@ -65,17 +145,15 @@ class CodeInvestigation:
         metrics: dict[str, int] | None = None,
     ) -> str:
         ranges = self._reads.setdefault(digest(path), [])
-        previous = next((ref for a, b, ref in reversed(ranges) if a <= start and b >= end), None)
+        size = end - start + 1
+        overlap = size - sum(b - a + 1 for a, b in _gaps(start, end, ranges))
         if metrics is not None:
-            overlap: set[int] = set()
-            for a, b, _ in ranges:
-                overlap.update(range(max(a, start), min(b, end) + 1))
-            metrics.update(read_lines=end - start + 1, overlap_lines=len(overlap))
+            metrics.update(read_lines=size, overlap_lines=overlap)
         self._read_count += 1
         self._since_read = 0
         hint = ""
-        if previous:
-            hint = f"。该范围也在 {previous} 内。仅在有新疑点时扩读上下文，避免重复取证。"
+        if overlap == size:
+            hint = f"。此前{self.coverage(path, start, end)}。同一事实证据充分时沿用原引用，必要时重读复核。"
         elif self._read_count in (3, 6, 12, 18, 24, 36):
             recent = "，".join(f"L{a}-{b} {ref}" for a, b, ref in reversed(ranges[-3:]))
             hint = (
@@ -103,9 +181,10 @@ class CodeInvestigation:
             ranges = self._reads.get(digest(path), [])
             pending = []
             for line in sorted(set(lines)):
-                proof = next((r for a, b, r in reversed(ranges) if a <= line <= b), None)
+                proof = next((r for r in reversed(ranges) if r[0] <= line <= r[1]), None)
                 if proof:
-                    existing.setdefault(proof, f"#{n} L{line} 已有 {proof}")
+                    a, b, ref = proof
+                    existing.setdefault(ref, f"#{n} L{line} 已有 {ref} L{a}-{b}")
                     covered += 1
                 else:
                     pending.append(line)
@@ -124,11 +203,61 @@ class CodeInvestigation:
             return ""
         details = [*batch, *list(existing.values())[:4]]
         hint = "文件按首次出现编号。" + "，".join(details) + "。"
+        if existing:
+            hint += "已读仅指所列行段。原文足以证明同一事实时沿用引用，缺上下文或需复核时重读。"
         if len(batch) > 1:
             hint += "相关范围同轮并行 Read，必要时扩读。"
         if limited or len(ready) > len(batch) or len(existing) > 4:
             hint += "仅列部分定位，按需补查。"
         return hint
+
+    def symbol_checked(self, name: str, *, unavailable: bool) -> None:
+        self._symbol_names.add(digest(name))
+        self.symbol_unavailable |= unavailable
+
+    def route_hint(
+        self,
+        options: dict[str, Any],
+        metrics: dict[str, int],
+        scanned: int,
+        turn: int,
+        *,
+        symbol: str = "",
+    ) -> str:
+        """只对本次真实扫描反馈建议，不能用索引排除量估算搜索成本。"""
+        if turn and turn <= self._last_route_turn:
+            return ""
+        located = metrics.get("located_lines", 0)
+        covered = located > 0 and located == metrics.get("covered_locations")
+        if (
+            symbol
+            and not self.symbol_unavailable
+            and not covered
+            and self._symbol_suggestions < 3
+            and digest(symbol) not in self._symbol_names
+        ):
+            self._symbol_names.add(digest(symbol))
+            self._symbol_suggestions += 1
+            self._last_route_turn = max(turn, self._last_route_turn)
+            metrics["symbol_hint"] = 1
+            return (
+                "若仍需找定义，优先用 lookup_source_symbol 查询刚才的精确名称，按 scope 或 path 消歧。"
+                "查引用继续用 Grep，已知行段直接 Read。定位不能作证。"
+            )
+        if scanned < 512 or metrics.get("index_used"):
+            return ""
+        fallback = metrics.get("index_fallback", 0)
+        reason = metrics.get("pattern_fallback", 0) if fallback == 1 else 0
+        key = digest([options.get(k) for k in ("path", "glob", "type_globs")] + [fallback, reason])
+        if key in self._fallback_scopes:
+            return ""
+        self._fallback_scopes.add(key)
+        self._last_route_turn = max(turn, self._last_route_turn)
+        metrics["broad_hint"] = 1
+        return (
+            "本次大范围扫描未用索引。若不影响覆盖，可用至少三个字符的精确文字、已知类型或授权子目录定位。"
+            "仍需核对其他入口或例外时继续跨目录查证。"
+        )
 
     def search(
         self,
